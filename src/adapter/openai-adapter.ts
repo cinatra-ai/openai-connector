@@ -7,6 +7,7 @@ import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 // connector-local now). Zero behavior change: the connector's logging-enabled
 // check + redaction still apply unchanged.
 import { writeOpenAILogFile } from "../index";
+import { getOpenAIDeps } from "../deps";
 import type {
   LlmProviderAdapter,
   LlmTool,
@@ -599,10 +600,12 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           // actionable error naming the unreachable URL instead of the opaque raw
           // 424. We do NOT silently drop the toolbox in production: a run meant to
           // use the cinatra tools would otherwise answer without them.
+          // The host decides whether this is a development instance (its runtime-mode
+          // service, bound in register.ts), never this file's own reading of the environment.
           const recovery = planMcpToolListErrorRecovery(
             apiError,
             requestBody.tools,
-            process.env.CINATRA_RUNTIME_MODE === "development",
+            getOpenAIDeps().isAppDevelopmentMode(),
           );
           if (recovery.kind === "retry") {
             console.warn("[openai] MCP tool enumeration failed (424) — retrying without MCP tool (dev)");
@@ -952,7 +955,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
               ? planMcpToolListErrorRecovery(
                   classifyError,
                   attemptTools,
-                  process.env.CINATRA_RUNTIME_MODE === "development",
+                  getOpenAIDeps().isAppDevelopmentMode(),
                 )
               : ({ kind: "none" } as const);
 

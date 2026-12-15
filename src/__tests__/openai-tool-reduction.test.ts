@@ -14,6 +14,7 @@ vi.mock("openai", () => ({
 vi.mock("../index", () => ({ writeOpenAILogFile: vi.fn(async () => {}) }));
 
 import { createOpenAIProviderAdapter } from "../adapter/openai-adapter";
+import { _resetOpenAIDepsForTests, registerOpenAIConnector } from "../deps";
 
 type Road = "generate" | "stream";
 const answer = "The reduced attempt's answer";
@@ -98,13 +99,20 @@ function requests(road: Road) {
   });
 }
 
+/** Bind the host answer the adapter asks for the runtime mode (the host's runtime-mode service, as register.ts binds it). */
+function hostSaysDevelopment(development: boolean) {
+  registerOpenAIConnector({ isAppDevelopmentMode: () => development } as never);
+}
+
 beforeEach(() => {
   create.mockReset(); stream.mockReset();
-  vi.stubEnv("CINATRA_RUNTIME_MODE", "development");
+  // The host says development; the environment says the opposite, so only the host can decide.
+  vi.stubEnv("CINATRA_RUNTIME_MODE", "production");
+  hostSaysDevelopment(true);
   vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
-afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); _resetOpenAIDepsForTests(); });
 
 describe.each<Road>(["generate", "stream"])("%s caller-owned tool reduction (#3728)", (road) => {
   it("reports only the removed caller MCP identities once, before the reduced request and its answer", async () => {
@@ -179,7 +187,11 @@ describe.each<Road>(["generate", "stream"])("%s caller-owned tool reduction (#37
     });
 
   it.each(["production", "mcp-only"])("preserves %s refusal, with no reduced retry or notification", async (kind) => {
-    if (kind === "production") vi.stubEnv("CINATRA_RUNTIME_MODE", "production");
+    if (kind === "production") {
+      // The host says production while the environment says development: the host decides.
+      vi.stubEnv("CINATRA_RUNTIME_MODE", "development");
+      hostSaysDevelopment(false);
+    }
     attempts(road, hostedError);
     const reduced = vi.fn();
     const offered = kind === "mcp-only" ? tools.filter((tool) => tool.type === "mcp") : tools;
