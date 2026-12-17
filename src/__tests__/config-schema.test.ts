@@ -3,10 +3,8 @@
 //
 // The OpenAI connector ships a `uiSurface:"schema-config"` declaration so the
 // host renders its setup + skills-settings surface from DATA with NO rebuild
-// (cinatra#782). These tests prove the declared `cinatra.configSchema` passes
-// the PUBLIC validation path — the SAME fail-closed `validateConfigSchema` the
-// repo's `extension-kind-gate.mjs` runs in CI (a rules-only port of the host's
-// `parseSchemaConfig` in src/lib/extension-schema-config.ts). They also pin the
+// (cinatra#782). These tests pin the declared `cinatra.configSchema` (the
+// grammar itself is checked by cinatra's shared conformance check). They pin the
 // cinatra#782 field-kind grammar (dynamic-select-options / boolean / number /
 // free-list) AND the cinatra#57 tab-group reorg (design spec: app-connectors
 // §II — a "Setup" base tab and a reserved "Help" tab always last), catching a
@@ -16,8 +14,6 @@ import { describe, expect, it } from "vitest";
 // The package.json is the manifest the host materializes; the configSchema under
 // `cinatra` is the exact data the renderer parses.
 import pkg from "../../package.json" with { type: "json" };
-// The repo's standalone, zero-dependency validator (the kind-gate's public path).
-import { validateConfigSchema } from "../../extension-kind-gate.mjs";
 
 const cinatra = (pkg as { cinatra: Record<string, unknown> }).cinatra;
 const configSchema = (cinatra as { configSchema?: unknown }).configSchema;
@@ -48,10 +44,6 @@ describe("openai-connector cinatra.configSchema", () => {
     // currentConfig is the connector's existing manage-gated persisted-values
     // read (see register-ui-actions.test.ts — it never returns the apiKey).
     expect((configSchema as { hydrateAction?: string }).hydrateAction).toBe("currentConfig");
-  });
-
-  it("the declared configSchema parses with ZERO validation errors", () => {
-    expect(validateConfigSchema(configSchema)).toEqual([]);
   });
 
   it("covers the CONNECTION surface (the Setup tab): secret apiKey, text project/org, select tier, dynamic model picker, save/clear, banner, status probe", () => {
@@ -159,98 +151,6 @@ describe("openai-connector cinatra.configSchema", () => {
         .map((f) => (f as { key?: string }).key)
         .filter((k): k is string => typeof k === "string");
       expect(new Set(allKeyed).size).toBe(allKeyed.length);
-    });
-  });
-
-  describe("tabs vocabulary — FAIL-CLOSED (mirrors the host parser's tab rules)", () => {
-    const baseField = { kind: "secret", key: "apiKey", label: "API key" };
-    const wrapTabs = (tabsRaw: unknown) => ({ fields: [baseField], tabs: tabsRaw });
-
-    it("rejects a non-array tabs root", () => {
-      expect(validateConfigSchema(wrapTabs({})).length).toBeGreaterThan(0);
-    });
-
-    it("rejects an unknown key on a tab (no executable/HTML carrier)", () => {
-      expect(
-        validateConfigSchema(
-          wrapTabs([{ id: "x", label: "X", fields: [{ kind: "text", key: "k", label: "L" }], onClick: "alert(1)" }]),
-        ).length,
-      ).toBeGreaterThan(0);
-    });
-
-    it("rejects a duplicate tab id", () => {
-      expect(
-        validateConfigSchema(
-          wrapTabs([
-            { id: "dup", label: "One", fields: [{ kind: "text", key: "k1", label: "L" }] },
-            { id: "dup", label: "Two", fields: [{ kind: "text", key: "k2", label: "L" }] },
-          ]),
-        ).length,
-      ).toBeGreaterThan(0);
-    });
-
-    it("rejects a field key duplicated across the base fields and a tab", () => {
-      expect(
-        validateConfigSchema(wrapTabs([{ id: "t", label: "T", fields: [{ kind: "text", key: "apiKey", label: "Dup" }] }])).length,
-      ).toBeGreaterThan(0);
-    });
-
-    it("rejects an invalid tab id, a missing label, and an empty fields array", () => {
-      expect(validateConfigSchema(wrapTabs([{ id: "1bad", label: "X", fields: [{ kind: "text", key: "k", label: "L" }] }])).length).toBeGreaterThan(0);
-      expect(validateConfigSchema(wrapTabs([{ id: "t", fields: [{ kind: "text", key: "k", label: "L" }] }])).length).toBeGreaterThan(0);
-      expect(validateConfigSchema(wrapTabs([{ id: "t", label: "T", fields: [] }])).length).toBeGreaterThan(0);
-    });
-  });
-
-  describe("validateConfigSchema is FAIL-CLOSED on each cinatra#782 kind", () => {
-    const wrap = (field: Field) => ({ fields: [field] });
-
-    it("rejects dynamic-select-options with a missing/invalid optionsAction", () => {
-      expect(validateConfigSchema(wrap({ kind: "dynamic-select-options", key: "m", label: "Model" })).length).toBeGreaterThan(0);
-      expect(
-        validateConfigSchema(wrap({ kind: "dynamic-select-options", key: "m", label: "Model", optionsAction: "../../etc/passwd" })).length,
-      ).toBeGreaterThan(0);
-    });
-
-    it("rejects a boolean with a non-boolean defaultValue", () => {
-      expect(validateConfigSchema(wrap({ kind: "boolean", key: "b", label: "B", defaultValue: "yes" })).length).toBeGreaterThan(0);
-    });
-
-    it("rejects a number with a non-finite bound, step<=0, min>max, or defaultValue out of range", () => {
-      expect(validateConfigSchema(wrap({ kind: "number", key: "n", label: "N", min: "x" as unknown as number })).length).toBeGreaterThan(0);
-      expect(validateConfigSchema(wrap({ kind: "number", key: "n", label: "N", step: 0 })).length).toBeGreaterThan(0);
-      expect(validateConfigSchema(wrap({ kind: "number", key: "n", label: "N", min: 10, max: 5 })).length).toBeGreaterThan(0);
-      expect(validateConfigSchema(wrap({ kind: "number", key: "n", label: "N", min: 1, max: 10, defaultValue: 99 })).length).toBeGreaterThan(0);
-    });
-
-    it("rejects a free-list / number / boolean with a missing key", () => {
-      expect(validateConfigSchema(wrap({ kind: "free-list", label: "L" })).length).toBeGreaterThan(0);
-      expect(validateConfigSchema(wrap({ kind: "number", label: "N" })).length).toBeGreaterThan(0);
-      expect(validateConfigSchema(wrap({ kind: "boolean", label: "B" })).length).toBeGreaterThan(0);
-    });
-
-    it("rejects a malformed root hydrateAction declaration (fail-closed, same grammar as every actionId)", () => {
-      const base = { fields: [{ kind: "text", key: "k", label: "K" }] };
-      expect(validateConfigSchema({ ...base, hydrateAction: "currentConfig" })).toEqual([]);
-      for (const bad of ["", "1bad", "../x", 42, {}]) {
-        expect(
-          validateConfigSchema({ ...base, hydrateAction: bad }),
-          `expected hydrateAction ${JSON.stringify(bad)} to be rejected`,
-        ).toContain('configSchema: "hydrateAction" must be a valid actionId string');
-      }
-    });
-
-    it("rejects an UNKNOWN key on a new-kind field (no executable/HTML carrier smuggled in)", () => {
-      for (const evil of ["html", "onClick", "render", "component", "script", "dangerouslySetInnerHTML"]) {
-        expect(
-          validateConfigSchema(wrap({ kind: "boolean", key: "b", label: "B", [evil]: "<script>x</script>" })).length,
-          `expected ${evil} to be rejected on a boolean field`,
-        ).toBeGreaterThan(0);
-        expect(
-          validateConfigSchema(wrap({ kind: "free-list", key: "l", label: "L", [evil]: "x" })).length,
-          `expected ${evil} to be rejected on a free-list field`,
-        ).toBeGreaterThan(0);
-      }
     });
   });
 });
