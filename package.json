@@ -1,6 +1,6 @@
 {
   "name": "@cinatra-ai/openai-connector",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "license": "Apache-2.0",
   "type": "module",
   "files": [
@@ -57,7 +57,7 @@
       "capabilities",
       "ui"
     ],
-    "sdkAbiRange": "^2",
+    "sdkAbiRange": "^2.10.0",
     "providerConfigKey": "cinatra-openai",
     "llmProvider": {
       "abiVersion": 2,
@@ -82,7 +82,8 @@
         ]
       },
       "defaultCapable": true,
-      "wizardEligible": true
+      "wizardEligible": true,
+      "skillDeliveryTransport": "hosted_shell"
     },
     "uiSurface": "schema-config",
     "configSchema": {
