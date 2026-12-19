@@ -35,6 +35,7 @@ import type {
   LlmBatchV2SubmitResult,
   LlmBatchV2State,
   LlmBatchV2Outcome,
+  LlmAttachmentInputSurface,
 } from "@cinatra-ai/sdk-extensions/llm-provider-adapter-contract";
 // Native attachment emission is guarded; legacy behavior remains
 // byte-identical when no resolvedAttachments are present. The openai value
@@ -110,6 +111,35 @@ const MAX_TOOL_RESULT_CHARS = 8000;
 // shell-incompatible base model.
 const DEFAULT_MODEL = "gpt-5.5";
 const MAX_FUNCTION_TOOLS = 128;
+
+/**
+ * The files a chat or agent attachment may hand to OpenAI as the provider's own
+ * file reference, stated by the adapter so the host needs no rule of its own
+ * (cinatra-ai/cinatra#5113). Plain data, checked by the host with
+ * `validateLlmAttachmentInput`: model ids that start with `gpt-5` or `gpt-4o`
+ * take PDF, plain text, Markdown, CSV and JSON files and every `image/...`
+ * type, up to 32 MB each. The host hands each such file back labelled
+ * `openai_input_file`, the label this adapter selects resolved attachments by.
+ * The host may reuse an uploaded file's reference for six hours.
+ */
+export const OPENAI_ATTACHMENT_INPUT: LlmAttachmentInputSurface = {
+  rules: [
+    {
+      modelPrefixes: ["gpt-5", "gpt-4o"],
+      mimeTypes: [
+        "application/pdf",
+        "text/plain",
+        "text/markdown",
+        "text/csv",
+        "application/json",
+        "image/",
+      ],
+      maxBytes: 32 * 1024 * 1024,
+      nativeKind: "openai_input_file",
+      cacheTtlMs: 6 * 60 * 60 * 1000,
+    },
+  ],
+};
 
 // ---------------------------------------------------------------------------
 // Client construction
@@ -537,6 +567,11 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
   return {
     provider: "openai",
     defaultModel: model,
+
+    // The attachment input this provider accepts, stated by the adapter so the
+    // host needs no rule of its own (cinatra-ai/cinatra#5113). Plain data; a host
+    // below SDK ABI 2.11.0 does not read it and applies its own, equal rules.
+    attachmentInput: OPENAI_ATTACHMENT_INPUT,
 
     // -----------------------------------------------------------------------
     // generate — non-streaming, with optional multi-step tool loop
