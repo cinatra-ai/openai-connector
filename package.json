@@ -202,6 +202,7 @@
       ]
     },
     "consumes": [],
-    "mcpPrimitivePrefixes": ["openai_"]
+    "mcpPrimitivePrefixes": ["openai_"],
+    "connectionKeys": ["openai"]
   }
 }
