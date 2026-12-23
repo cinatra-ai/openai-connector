@@ -58,6 +58,7 @@
       "ui"
     ],
     "sdkAbiRange": "^2.10.0",
+    "serverExternalPackages": ["openai"],
     "providerConfigKey": "cinatra-openai",
     "llmProvider": {
       "abiVersion": 2,
