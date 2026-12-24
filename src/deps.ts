@@ -3,7 +3,7 @@
 // Decouples the connector from host-internal modules: `@/lib/database`
 // (connector-config + the openai connection row), `@/lib/openai-connection-store`
 // (host-shared — read by setup-status route, /configuration/llm, setup-wizard,
-// campaigns/actions, NOT relocatable into this package), `@/lib/mcp-self-client`,
+// campaigns/actions, NOT relocatable into this package),
 // `@/lib/runtime-mode`, `@/lib/notifications`. The host binds concrete impls at
 // boot via `registerOpenAIConnector(deps)`; runtime functions resolve them via
 // `getOpenAIDeps()`.
@@ -107,7 +107,6 @@ export interface OpenAIConnectorDeps {
   clearOpenAIConnection: () => Promise<void>;
   updateOpenAILoggingEnabled: (loggingEnabled: boolean) => Promise<void>;
   // misc host singletons
-  buildAppMcpSelfClientHeaders: () => Record<string, string>;
   isAppDevelopmentMode: () => boolean;
   createNotification: (input: {
     title: string;

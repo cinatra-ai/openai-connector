@@ -101,7 +101,6 @@ export function buildOpenAIConnectionHeaders(input: {
   projectId?: string;
 }) {
   return {
-    ...getOpenAIDeps().buildAppMcpSelfClientHeaders(),
     ...(input.organizationId ? { "OpenAI-Organization": input.organizationId } : {}),
     ...(input.projectId ? { "OpenAI-Project": input.projectId } : {}),
   } satisfies Record<string, string>;
