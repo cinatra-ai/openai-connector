@@ -75,7 +75,6 @@ type HostOpenAIConnectionShape = {
   clear: OpenAIConnectorDeps["clearOpenAIConnection"];
   updateLoggingEnabled: OpenAIConnectorDeps["updateOpenAILoggingEnabled"];
 };
-type HostMcpSelfClientShape = { buildHeaders(): Record<string, string> };
 type HostRuntimeModeShape = { isDevelopment(): boolean };
 type HostNotificationsShape = { create: OpenAIConnectorDeps["createNotification"] };
 
@@ -112,7 +111,6 @@ function nangoSystem(ctx: ExtensionHostContext): NangoSystemSurface {
 function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
   const config = () => hostService<HostConnectorConfigShape>(ctx, "@cinatra-ai/host:connector-config");
   const connection = () => hostService<HostOpenAIConnectionShape>(ctx, "@cinatra-ai/host:openai-connection");
-  const selfClient = () => hostService<HostMcpSelfClientShape>(ctx, "@cinatra-ai/host:mcp-self-client");
   const runtimeMode = () => hostService<HostRuntimeModeShape>(ctx, "@cinatra-ai/host:runtime-mode");
   const notifications = () => hostService<HostNotificationsShape>(ctx, "@cinatra-ai/host:notifications");
   const nango = () => nangoSystem(ctx);
@@ -125,7 +123,6 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
     updateOpenAIConnection: (input) => connection().update(input),
     clearOpenAIConnection: () => connection().clear(),
     updateOpenAILoggingEnabled: (loggingEnabled) => connection().updateLoggingEnabled(loggingEnabled),
-    buildAppMcpSelfClientHeaders: () => selfClient().buildHeaders(),
     isAppDevelopmentMode: () => runtimeMode().isDevelopment(),
     createNotification: (input) => notifications().create(input),
     // Host-owned capture (cinatra#981) — `ctx.logger.capture`/`captureDirectory`
