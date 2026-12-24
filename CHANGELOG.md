@@ -6,6 +6,7 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
+- Added: the connector states through `readPricing` that asynchronous batch work of each model it offers costs half the synchronous rate. It states no text price: a host keeps taking that from a price a person entered or from its price list. A host that does not read the statement keeps its own batch rate.
 - Security: requests to OpenAI (the model list and the responses calls) no longer carry the `X-Cinatra-MCP-*` headers of the instance's own MCP client, which held its client id and client secret. OpenAI never needed them. The connector no longer resolves the host service that builds them. A client secret stored on an instance while an earlier version was in use counts as known to the provider.
 - Added: the provider adapter states `attachmentInput`, the files a chat or agent attachment may hand to OpenAI as a provider file: for models whose id starts with `gpt-5` or `gpt-4o`, PDF, plain text, Markdown, CSV, JSON and image files up to 32 MB, with the label `openai_input_file` and a six-hour reuse of an uploaded file. It equals the rule the host applies today, so behaviour does not change; a host below SDK ABI 2.11.0 does not read it and keeps its own rule.
 - Added: the `cinatra.llmProvider` block declares `skillDeliveryTransport: "hosted_shell"`, the transport this connector's skills reach the model through. It equals the mapping core applies today, so behaviour does not change. The declaration needs SDK ABI 2.10.0, so `sdkAbiRange` is now `^2.10.0`.

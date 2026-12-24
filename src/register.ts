@@ -46,6 +46,7 @@ import {
 import { OPENAI_LOG_CAPTURE_CHANNEL } from "./log-capture-channel";
 import { makeOpenAIConnectionActions } from "./actions-core";
 import { registerOpenAIUiActions } from "./register-ui-actions";
+import { readOpenAIModelPrices } from "./model-prices";
 import { registerOpenAIConnector, type OpenAIConnectorDeps } from "./deps";
 // The relocated OpenAI request-translation adapter (llm-providers S4,
 // cinatra#1715). The host's packages/llm resolves this connector's
@@ -198,6 +199,8 @@ export function register(ctx: ExtensionHostContext): void {
     packageName: PACKAGE_NAME,
     impl: {
       providerId: "openai",
+      // The prices this connector states for its models (cinatra#5066).
+      readPricing: () => readOpenAIModelPrices(),
       isConnectionReady: (connection?: unknown) =>
         isOpenAIConnectionReady((connection ?? undefined) as OpenAIConnectionConfig | undefined),
       getConfiguredConnection: (connection?: unknown) =>
