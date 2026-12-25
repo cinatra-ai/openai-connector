@@ -33,6 +33,7 @@ All notable changes to this project are documented here. This project adheres to
 - Reinstated the singular-native-shell provider-translation battery deleted from core (`src/__tests__/sandbox-provider-translation.test.ts`), driving the real adapter with scripted Responses-API shapes over both `generate` and `stream`.
 - Fixed: at OpenAI's 128-tool ceiling the request-translation layer sliced the tools array blindly, which could drop the single native `shell` entry (the execution capability is appended last) while the injected system cue still advertised the sandbox. Truncation now removes only generic function tools, from the end; the native shell, `sandbox_execute`, `skill_file_read`, `mcp` and `web_search` entries always survive. Requests at or under the ceiling are byte-identical.
 - Fixed: a save that is refused on the page of the providers returns to its window. The address had two question marks, so the window closed and the reason was lost.
+- Added: the manifest states that the saved connection serves the whole installation (`installationWideConnectionKeys`).
 
 ## 0.1.9
 
