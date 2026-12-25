@@ -24,10 +24,9 @@ import { openaiUserContent } from "../adapter/adapter-floor";
 
 const MB = 1024 * 1024;
 
-// The rule the host applies for OpenAI before this change. The adapter must
-// state exactly this, so the host reading it changes nothing for a person.
-const HOST_RULE_TODAY = {
-  modelPrefixes: ["gpt-5", "gpt-4o"],
+// The one rule, for every GPT model, so a newer version needs no new entry.
+const RULE = {
+  modelPrefixes: ["gpt-"],
   mimeTypes: [
     "application/pdf",
     "text/plain",
@@ -48,14 +47,14 @@ function statement() {
 }
 
 describe("the adapter's attachment input statement", () => {
-  it("states one rule, the same the host applies today", () => {
+  it("states one rule", () => {
     expect(statement()).toBe(OPENAI_ATTACHMENT_INPUT);
-    expect(statement().rules).toEqual([HOST_RULE_TODAY]);
+    expect(statement().rules).toEqual([RULE]);
   });
 
   it("passes the SDK check whole, and the host reads the same rule back", () => {
     const checked = validateLlmAttachmentInput(statement());
-    expect(checked).toEqual({ ok: true, value: { rules: [HOST_RULE_TODAY] } });
+    expect(checked).toEqual({ ok: true, value: { rules: [RULE] } });
   });
 
   it("names no media type twice, and a file handed back with the stated label reaches the request", () => {

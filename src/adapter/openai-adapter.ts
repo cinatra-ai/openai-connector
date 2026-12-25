@@ -6,7 +6,8 @@ import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 // through the `llm-provider-surface` capability is gone — the whole adapter is
 // connector-local now). Zero behavior change: the connector's logging-enabled
 // check + redaction still apply unchanged.
-import { writeOpenAILogFile } from "../index";
+import { listAvailableOpenAIModels, writeOpenAILogFile } from "../index";
+import { guardExits, withoutKey } from "../without-key";
 import { getOpenAIDeps } from "../deps";
 import type {
   LlmProviderAdapter,
@@ -51,6 +52,12 @@ import { planMcpToolListErrorRecovery } from "./openai-mcp-error";
 // sandbox_execution translation (native `type:"shell"` vs function-tool
 // fallback) — the same fact-set the chat runner / llm-bridge gates share.
 import { openAiModelSupportsShell } from "./openai-model-capabilities";
+import {
+  DECLARED_DEFAULT_OPENAI_MODEL,
+  effortFor,
+  outputLimitFor,
+  serviceTierFor,
+} from "../model-rules";
 // The contractual tool name ("sandbox_execute") — translation + dispatch key.
 import { SANDBOX_EXECUTE_TOOL_NAME } from "./adapter-floor";
 // The restricted named skill-read surface (singular-native-shell rule):
@@ -100,32 +107,24 @@ export type OpenAIConnectionConfig = OpenAILlmConnection;
 // connector-local (llm-providers S4 — cinatra#1715).
 
 const MAX_TOOL_RESULT_CHARS = 8000;
-// Canonical OpenAI fallback model when a connection carries no `defaultModel`.
-// MUST stay equal to `DEFAULT_OPENAI_MODEL_ID` in
-// `packages/agents/src/llm-provider-policy.ts` ("gpt-5.5"). We duplicate the
-// literal instead of importing it because `@cinatra-ai/agents` depends on
-// `@cinatra-ai/llm`, so importing the policy here would create a circular
-// dependency (cf. the layering note in `openai-model-capabilities.ts`). NEVER
-// base `gpt-5`: the operator-configured `connection.defaultModel` always wins,
-// and absent that we fall back to the canonical default, never the
-// shell-incompatible base model.
-const DEFAULT_MODEL = "gpt-5.5";
 const MAX_FUNCTION_TOOLS = 128;
 
 /**
  * The files a chat or agent attachment may hand to OpenAI as the provider's own
  * file reference, stated by the adapter so the host needs no rule of its own
  * (cinatra-ai/cinatra#5113). Plain data, checked by the host with
- * `validateLlmAttachmentInput`: model ids that start with `gpt-5` or `gpt-4o`
- * take PDF, plain text, Markdown, CSV and JSON files and every `image/...`
- * type, up to 32 MB each. The host hands each such file back labelled
+ * `validateLlmAttachmentInput`: every GPT model takes PDF, plain text, Markdown,
+ * CSV and JSON files and every `image/...` type, up to 32 MB each. OpenAI asks
+ * for a model with image input for PDF and names no model for the others
+ * (https://developers.openai.com/api/docs/guides/file-inputs, read on
+ * 2026-12-25). The host hands each such file back labelled
  * `openai_input_file`, the label this adapter selects resolved attachments by.
  * The host may reuse an uploaded file's reference for six hours.
  */
 export const OPENAI_ATTACHMENT_INPUT: LlmAttachmentInputSurface = {
   rules: [
     {
-      modelPrefixes: ["gpt-5", "gpt-4o"],
+      modelPrefixes: ["gpt-"],
       mimeTypes: [
         "application/pdf",
         "text/plain",
@@ -517,6 +516,33 @@ function sanitizeOutputItem(item: Record<string, unknown>): Record<string, unkno
   return rest;
 }
 
+/** The request fields that depend on the model: output limit, effort and tier. */
+function modelSettings(
+  resolvedModel: string,
+  input: Pick<GenerateInput, "maxTokens" | "reasoningEffort">,
+  connection: OpenAIConnectionConfig,
+): Record<string, unknown> {
+  const effort = effortFor(resolvedModel, input.reasoningEffort);
+  const tier = serviceTierFor(resolvedModel, connection.serviceTier);
+  return {
+    ...(input.maxTokens ? { max_output_tokens: outputLimitFor(resolvedModel, input.maxTokens) } : {}),
+    ...(effort ? { reasoning: { effort } } : {}),
+    ...(tier ? { service_tier: tier } : {}),
+  };
+}
+
+/** How the provider ended a response, and why when it ended it early. */
+function ending(response: unknown): { status: string; incompleteReason: string | null } {
+  const { status, incomplete_details: details } = (response ?? {}) as {
+    status?: string;
+    incomplete_details?: { reason?: string } | null;
+  };
+  return {
+    status: status ?? "completed",
+    incompleteReason: status === "incomplete" ? (details?.reason ?? "unknown") : null,
+  };
+}
+
 async function executeFunctionTool(tool: LlmFunctionTool, args: Record<string, unknown>): Promise<string> {
   try {
     const result = await tool.execute(args);
@@ -562,9 +588,11 @@ function extractOpenAIUsage(response: unknown): LlmUsageData | undefined {
 
 export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig): LlmProviderAdapter {
   const client = createClient(connection);
-  const model = connection.defaultModel ?? DEFAULT_MODEL;
+  const model = connection.defaultModel || DECLARED_DEFAULT_OPENAI_MODEL;
+  const { apiKey } = connection;
+  const log = (entry: Parameters<typeof writeOpenAILogFile>[0]) => writeOpenAILogFile({ ...entry, apiKey });
 
-  return {
+  const adapter: LlmProviderAdapter = {
     provider: "openai",
     defaultModel: model,
 
@@ -577,7 +605,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
     // generate — non-streaming, with optional multi-step tool loop
     // -----------------------------------------------------------------------
     async generate(input: GenerateInput): Promise<LlmResponse> {
-      const resolvedModel = input.model ?? model;
+      const resolvedModel = input.model || model;
       const maxSteps = input.maxSteps ?? 1;
       const logLabel = input.logLabel ?? "openai-generate";
 
@@ -606,16 +634,14 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           instructions: input.system,
           input: inputItems,
           ...(toolDefs && toolDefs.length > 0 ? { tools: toolDefs } : {}),
-          ...(input.maxTokens ? { max_output_tokens: input.maxTokens } : {}),
+          ...modelSettings(resolvedModel, input, connection),
           ...(input.outputSchema
             ? { text: { format: { type: "json_schema", name: "response", schema: input.outputSchema } } }
             : {}),
-          ...(input.reasoningEffort ? { reasoning: { effort: input.reasoningEffort } } : {}),
-          ...(connection.serviceTier ? { service_tier: connection.serviceTier } : {}),
           store: connection.promptCachingEnabled !== false,
         };
 
-        await writeOpenAILogFile({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: requestBody });
+        await log({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: requestBody });
 
 
         try {
@@ -652,7 +678,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
               stream: false,
             } as Parameters<typeof client.responses.create>[0]);
           } else if (recovery.kind === "fail") {
-            await writeOpenAILogFile({
+            await log({
               label: `${logLabel}-step-${step + 1}`,
               kind: "response",
               body: { error: String(apiError), message: recovery.message },
@@ -662,7 +688,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             (wrapped as { cause?: unknown }).cause = apiError;
             throw wrapped;
           } else {
-            await writeOpenAILogFile({
+            await log({
               label: `${logLabel}-step-${step + 1}`,
               kind: "response",
               body: { error: String(apiError), message: apiError instanceof Error ? apiError.message : undefined },
@@ -671,7 +697,11 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           }
         }
 
-        await writeOpenAILogFile({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: response }).catch(() => {});
+        await log({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: response }).catch(() => {});
+
+        // A response that was cut off can end inside a tool call's arguments, so
+        // none of its tool calls runs.
+        const cutOff = ending(response).incompleteReason !== null;
 
         // Extract text and tool calls from response output
         const outputItems = (response as { output?: unknown[] }).output ?? [];
@@ -696,7 +726,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             }
           }
 
-          if (typedItem.type === "function_call" && typedItem.name && typedItem.call_id) {
+          if (!cutOff && typedItem.type === "function_call" && typedItem.name && typedItem.call_id) {
             hasToolCalls = true;
             let args: Record<string, unknown> = {};
             try {
@@ -731,7 +761,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           // /skills staging). The legacy skill-shell fallback only serves
           // requests with no sandbox tool (e.g. an in-flight conversation
           // replaying a shell_call from before the cutover).
-          if (typedItem.type === "shell_call" && typedItem.call_id) {
+          if (!cutOff && typedItem.type === "shell_call" && typedItem.call_id) {
             hasToolCalls = true;
             const sandboxTool = findSandboxTool(input.tools ?? []);
             const shellTool = findShellTool(input.tools ?? []);
@@ -771,8 +801,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
 
       return {
         text: finalText,
-        status: "completed",
-        incompleteReason: null,
+        ...ending(response),
         rawBody: JSON.stringify({ text: finalText }),
         usage: extractOpenAIUsage(response),
         model: (response as { model?: string })?.model ?? undefined,
@@ -783,7 +812,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
     // stream — streaming with multi-step tool loop
     // -----------------------------------------------------------------------
     async stream(input: StreamInput): Promise<void> {
-      const resolvedModel = input.model ?? model;
+      const resolvedModel = input.model || model;
       const maxSteps = input.maxSteps ?? 6;
       const logLabel = input.logLabel ?? "openai-stream";
 
@@ -814,13 +843,11 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           instructions: input.system,
           input: inputItems,
           ...(toolDefs && toolDefs.length > 0 ? { tools: toolDefs } : {}),
-          ...(input.maxTokens ? { max_output_tokens: input.maxTokens } : {}),
-          ...(input.reasoningEffort ? { reasoning: { effort: input.reasoningEffort } } : {}),
-          ...(connection.serviceTier ? { service_tier: connection.serviceTier } : {}),
+          ...modelSettings(resolvedModel, input, connection),
           store: connection.promptCachingEnabled !== false,
         };
 
-        await writeOpenAILogFile({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: requestBody });
+        await log({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: requestBody });
 
         // Track pending tool calls during this step. Declared at STEP scope (used
         // after the attempt loop below) but RESET at the start of every attempt so
@@ -882,6 +909,11 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           // verbatim into the reply (#1694). Default null (= no phase) keeps
           // the same legacy-stream fail-open behavior as the type default.
           let currentOutputItemPhase: unknown = null;
+
+          // The response of a `response.incomplete` event. The SDK's
+          // `finalResponse()` takes only `response.completed` over, so without
+          // this a cut-off answer looks like one still in progress.
+          let incompleteResponse: unknown = null;
 
           let streamIterationError: Error | null = null;
           try {
@@ -946,6 +978,11 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   break;
                 }
 
+                case "response.incomplete": {
+                  incompleteResponse = event.response;
+                  break;
+                }
+
                 case "error": {
                   const errorMsg = (event as { message?: string }).message ?? "OpenAI stream error";
                   input.onError(new Error(errorMsg));
@@ -954,7 +991,9 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
               }
             }
           } catch (error) {
-            streamIterationError = error instanceof Error ? error : new Error("OpenAI stream failed");
+            // The server's log is an exit of its own.
+            streamIterationError =
+              error instanceof Error ? withoutKey(error, apiKey) : new Error("OpenAI stream failed");
             console.error(`[openai.ts] Stream iteration error at step ${step + 1}:`, streamIterationError.message, streamIterationError);
           }
 
@@ -972,11 +1011,14 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           let classifyError: unknown = streamIterationError;
           try {
             finalResponse = await stream.finalResponse();
+            if (incompleteResponse) finalResponse = incompleteResponse;
             stepError = null;
           } catch (finalErr) {
+            withoutKey(finalErr, apiKey);
             const msg = finalErr instanceof Error ? finalErr.message : "finalResponse() failed";
             console.error(`[openai.ts] finalResponse() failed at step ${step + 1}:`, msg);
-            stepError = streamIterationError ?? new Error(msg);
+            const status = (finalErr as { status?: unknown } | null)?.status;
+            stepError = streamIterationError ?? Object.assign(new Error(msg), status === undefined ? {} : { status });
             classifyError = streamIterationError ?? finalErr;
           }
 
@@ -1001,7 +1043,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             continue attempt;
           }
           if (recovery.kind === "fail") {
-            await writeOpenAILogFile({
+            await log({
               label: `${logLabel}-step-${step + 1}`,
               kind: "response",
               body: { error: String(classifyError), message: recovery.message },
@@ -1021,7 +1063,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           break attempt;
         }
         if (recovered) break; // a real (non-recoverable) step error was surfaced
-        await writeOpenAILogFile({
+        await log({
           label: `${logLabel}-step-${step + 1}`,
           kind: "response",
           body: { status: (finalResponse as { status?: string }).status, output: (finalResponse as { output?: unknown }).output },
@@ -1095,6 +1137,17 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
         }
 
         input.onStepEnd(step + 1);
+
+        // The answer was cut off: the caller hears it as an error, because a stream
+        // has no other way to say so. A tool call in it may be incomplete and does
+        // not run.
+        const { incompleteReason } = ending(finalResponse);
+        if (incompleteReason !== null) {
+          const usage = extractOpenAIUsage(finalResponse);
+          if (usage) input.onUsageData?.(usage);
+          input.onError(new Error(`OpenAI ended the answer before it was complete (${incompleteReason}).`));
+          break;
+        }
 
         // If there are no tool calls, we're done
         if (pendingFunctionCalls.length === 0 && pendingShellCalls.length === 0) {
@@ -1214,7 +1267,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
     // generateWithFileInput — for file_id references (OpenAI-specific)
     // -----------------------------------------------------------------------
     async generateWithFileInput(input: FileInputGenerateInput): Promise<LlmResponse> {
-      const resolvedModel = input.model ?? model;
+      const resolvedModel = input.model || model;
       const logLabel = input.logLabel ?? "openai-file-input";
 
       const requestBody = {
@@ -1229,22 +1282,20 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             ],
           },
         ],
-        ...(input.maxTokens ? { max_output_tokens: input.maxTokens } : {}),
+        ...modelSettings(resolvedModel, input, connection),
         ...(input.outputSchema
           ? { text: { format: { type: "json_schema" as const, name: "response", schema: input.outputSchema } } }
           : {}),
-        ...(input.reasoningEffort ? { reasoning: { effort: input.reasoningEffort } } : {}),
-        ...(connection.serviceTier ? { service_tier: connection.serviceTier } : {}),
       };
 
-      await writeOpenAILogFile({ label: logLabel, kind: "request", body: requestBody });
+      await log({ label: logLabel, kind: "request", body: requestBody });
 
       const response = await client.responses.create({
         ...requestBody,
         stream: false,
       } as Parameters<typeof client.responses.create>[0]);
 
-      await writeOpenAILogFile({ label: logLabel, kind: "response", body: response });
+      await log({ label: logLabel, kind: "response", body: response });
 
       // Extract text from response. This site previously checked no item
       // type at all — it read output_text from ANY item and relied on the
@@ -1268,8 +1319,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
 
       return {
         text,
-        status: (response as { status?: string }).status ?? null,
-        incompleteReason: null,
+        ...ending(response),
         rawBody: JSON.stringify(response),
       };
     },
@@ -1299,14 +1349,8 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
     // listModels — list available models from OpenAI
     // -----------------------------------------------------------------------
     async listModels(): Promise<string[]> {
-      const response = await client.models.list();
-      const models: string[] = [];
-      for await (const model of response) {
-        if (model.id) {
-          models.push(model.id);
-        }
-      }
-      return models.sort((a, b) => a.localeCompare(b));
+      // Through the one read of the list that everybody shares.
+      return listAvailableOpenAIModels({ ...connection, apiKey });
     },
 
     // -----------------------------------------------------------------------
@@ -1510,6 +1554,8 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
       },
     },
   };
+  // The one place through which an error of OpenAI reaches a caller.
+  return guardExits(adapter, apiKey);
 }
 
 // Connection resolution (`getConfiguredOpenAIConnection`) is the connector's
