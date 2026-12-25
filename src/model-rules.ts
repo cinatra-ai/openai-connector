@@ -12,6 +12,10 @@ export type OpenAIEffort = NonNullable<GenerateInput["reasoningEffort"]>;
 /** The effort of a call whose caller names none. */
 export const DEFAULT_OPENAI_EFFORT: OpenAIEffort = "medium";
 
+/** The value of the select's "Latest" option. It is never stored: a connection
+ *  that follows the latest model stores an empty model. */
+export const LATEST_MODEL_OPTION = "latest";
+
 /**
  * The default model of a process that has not read the model list yet or cannot
  * read it. It equals `cinatra.llmProvider.models.default` in package.json; a test

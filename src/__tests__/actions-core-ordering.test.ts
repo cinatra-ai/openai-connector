@@ -51,9 +51,12 @@ const createNotification = vi.fn(
 );
 const clearConnectionRecords = vi.fn(async (_connectorKey: string) => {});
 
+let stored: { apiKey?: string; projectId?: string };
+
 function installDeps() {
+  stored = {};
   const deps = {
-    readOpenAIConnection: vi.fn(() => ({ apiKey: undefined })),
+    readOpenAIConnection: () => stored,
     updateOpenAIConnection,
     createNotification,
     nango: {
@@ -226,6 +229,16 @@ describe("saveConnection — validate-before-persist ordering", () => {
     // And the save still completed: redaction must not turn a partial save into a
     // refusal.
     expect(updateOpenAIConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it("a new key that the connection service has taken is saved whole, also when another person saved meanwhile", async () => {
+    idx.syncOpenAIConnectionToNango.mockImplementationOnce(async () => {
+      stored = { apiKey: "sk-other", projectId: "proj_2" };
+    });
+    await expect(actions.saveConnection(formData({ apiKey: "sk-x", projectId: "proj_1" }))).rejects.toMatchObject({
+      redirectUrl: "/configuration/llm",
+    });
+    expect(updateOpenAIConnection).toHaveBeenCalledWith(expect.objectContaining({ apiKey: "sk-x", projectId: "proj_1" }));
   });
 
   it("on success, validation runs first, the Nango pointer is committed BEFORE the DB update", async () => {

@@ -37,8 +37,11 @@ import {
   getDefaultOpenAIServiceTier,
   isOpenAIConnectionReady,
   listAvailableOpenAIModels,
+  resolveOpenAIDefaultModel,
 } from "./index";
 import { getOpenAIDeps } from "./deps";
+import { ModelListError } from "./latest-model";
+import { LATEST_MODEL_OPTION } from "./model-rules";
 import type { OpenAIManageGuard } from "./actions-core";
 import {
   OPENAI_PARTIAL_SAVE_BANNER,
@@ -62,6 +65,7 @@ export type OpenAIConnectionActions = {
 export type BannerResult = {
   banner: "saved" | "cleared" | "error" | typeof OPENAI_PARTIAL_SAVE_BANNER;
   error?: string;
+  message?: string;
 };
 
 /**
@@ -128,7 +132,6 @@ function errorMessageFromLocation(location: string): string | null {
  *  un-prepopulated render, so it is treated as "keep persisted". */
 const DECLARED_DEFAULTS = {
   serviceTier: "default",
-  defaultModel: "gpt-5.5",
 } as const;
 
 /** Read a string field from a JSON input object (fail-soft). */
@@ -144,19 +147,19 @@ function str(input: unknown, key: string): string | undefined {
  * Build a FormData for the `actions-core` connection writer from JSON, applying
  * the no-loss merge against the PERSISTED connection. The apiKey is forwarded
  * ONLY when non-empty (write-only secret — empty keeps the saved key).
- * projectId/organizationId: empty keeps persisted. serviceTier/defaultModel: a
- * submitted DECLARED DEFAULT while persisted differs keeps persisted.
+ * projectId/organizationId/defaultModel: empty is left out, and the writer keeps the
+ * one it finds saved itself. serviceTier: a submitted DECLARED DEFAULT while persisted
+ * differs keeps persisted. "Latest" is a choice like every model.
  */
 function connectionFormData(input: unknown, persisted: OpenAIConnectionSnapshot): FormData {
   const fd = new FormData();
   const apiKey = str(input, "apiKey")?.trim();
   if (apiKey) fd.set("apiKey", apiKey);
 
-  // Optional text scoping: empty keeps persisted (clearing needs host initialValues).
-  for (const key of ["projectId", "organizationId"] as const) {
+  // Empty keeps persisted (clearing the text scoping needs host initialValues).
+  for (const key of ["projectId", "organizationId", "defaultModel"] as const) {
     const submitted = str(input, key)?.trim();
-    const value = submitted && submitted.length > 0 ? submitted : persisted[key];
-    if (value !== undefined && value !== "") fd.set(key, value);
+    if (submitted) fd.set(key, submitted);
   }
 
   // serviceTier: keep persisted when the submission is the declared default and
@@ -168,25 +171,23 @@ function connectionFormData(input: unknown, persisted: OpenAIConnectionSnapshot)
       : submittedTier;
   if (tier !== undefined) fd.set("serviceTier", tier);
 
-  // defaultModel: keep persisted when the submission is the declared default and
-  // persisted differs.
-  const submittedModel = str(input, "defaultModel");
-  const model =
-    submittedModel === undefined || (submittedModel === DECLARED_DEFAULTS.defaultModel && persisted.defaultModel && persisted.defaultModel !== submittedModel)
-      ? persisted.defaultModel
-      : submittedModel;
-  if (model !== undefined && model !== "") fd.set("defaultModel", model);
-
   return fd;
 }
 
 /** The persisted connection fields the no-loss connection merge reads. */
 type OpenAIConnectionSnapshot = {
-  projectId?: string;
-  organizationId?: string;
   serviceTier?: string;
-  defaultModel?: string;
 };
+
+const WRITE_FAILED = "Unable to save the OpenAI settings.";
+
+/** The saved connection. A failure to read it is told in our own words: the text of the
+ *  service that keeps the key can quote it. */
+async function savedConnection() {
+  return getConfiguredOpenAIConnection().catch(() => {
+    throw new Error("The saved OpenAI key could not be read.");
+  });
+}
 
 /** Run a reused redirect-based write body and translate its terminal
  *  `redirect()` into a banner result. A success redirect → `{banner:"saved"}`
@@ -210,7 +211,9 @@ async function runWrite(
       // Treating an empty message as success would hide a real failure.
       const errMsg = errorMessageFromLocation(location);
       if (errMsg !== null) {
-        return { banner: "error", error: errMsg || "Unable to save the OpenAI settings." };
+        // The reused body puts only sentences of its own there. The page shows this one.
+        const message = errMsg || WRITE_FAILED;
+        return { banner: "error", error: message, message };
       }
       // A SUCCESS target carrying the degraded-save notice is a partial save, not
       // a clean one (cinatra#2094 F9).
@@ -220,8 +223,8 @@ async function runWrite(
       // No `error` param → the success redirect target.
       return { banner: successBanner };
     }
-    const message = error instanceof Error ? error.message : "Unable to save the OpenAI settings.";
-    return { banner: "error", error: message };
+    // The text of another error can quote the key.
+    return { banner: "error", error: WRITE_FAILED };
   }
 }
 
@@ -245,8 +248,22 @@ export function registerOpenAIUiActions(
     id: "listModels",
     handler: async (): Promise<{ options: Array<{ value: string; label: string }> }> => {
       await requireManage();
-      const models = filterSelectableOpenAIModels(await listAvailableOpenAIModels({}));
-      return { options: models.map((m) => ({ value: m, label: m })) };
+      const connection = await savedConnection();
+      if (!connection) throw new ModelListError("OpenAI is not connected.");
+      // This read also says which model is the latest.
+      const models = filterSelectableOpenAIModels(await listAvailableOpenAIModels(connection));
+      const latest = await resolveOpenAIDefaultModel({ ...connection, defaultModel: undefined });
+      const chosen = getOpenAIDeps().readOpenAIConnection()?.defaultModel;
+      const option = (model: string) => ({ value: model, label: model });
+      // The form selects the first option when it could not load the saved values, so a
+      // saved choice comes first: a save of another field then keeps it.
+      return {
+        options: [
+          ...(chosen ? [option(chosen)] : []),
+          { value: LATEST_MODEL_OPTION, label: `Latest (${latest})` },
+          ...models.filter((model) => model !== chosen).map(option),
+        ],
+      };
     },
   });
 
@@ -264,7 +281,7 @@ export function registerOpenAIUiActions(
     id: "connectionStatus",
     handler: async (): Promise<{ connected: true; ready: true }> => {
       await requireManage();
-      const connection = await getConfiguredOpenAIConnection();
+      const connection = await savedConnection();
       if (!isOpenAIConnectionReady(connection ?? undefined)) {
         throw new Error("OpenAI is not connected. Save a validated API key first.");
       }
@@ -289,7 +306,7 @@ export function registerOpenAIUiActions(
       if (connection?.projectId) out.projectId = connection.projectId;
       if (connection?.organizationId) out.organizationId = connection.organizationId;
       out.serviceTier = connection?.serviceTier ?? getDefaultOpenAIServiceTier();
-      if (connection?.defaultModel) out.defaultModel = connection.defaultModel;
+      out.defaultModel = connection?.defaultModel || LATEST_MODEL_OPTION;
       return out;
     },
   });
@@ -305,12 +322,8 @@ export function registerOpenAIUiActions(
     id: "saveConnection",
     handler: async (input: unknown): Promise<BannerResult> => {
       await requireManage();
-      const persisted = getOpenAIDeps().readOpenAIConnection();
       const snapshot: OpenAIConnectionSnapshot = {
-        projectId: persisted?.projectId,
-        organizationId: persisted?.organizationId,
-        serviceTier: persisted?.serviceTier,
-        defaultModel: persisted?.defaultModel,
+        serviceTier: getOpenAIDeps().readOpenAIConnection()?.serviceTier,
       };
       return runWrite(() => actions.saveConnection(connectionFormData(input, snapshot)), "saved");
     },

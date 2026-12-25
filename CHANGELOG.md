@@ -10,7 +10,12 @@ All notable changes to this project are documented here. This project adheres to
 - Changed: a call is sent with the effort its caller names, else `medium`. A model that does not take that effort gets none.
 - Changed: a caller's output limit means the answer. A model that thinks gets 25,000 tokens more for the thinking, up to its own maximum of 128,000. A call whose caller names no limit is sent without one.
 - Changed: an answer that was cut off is reported: `status` and `incompleteReason` carry what OpenAI says, a stream ends with an error, and no tool call of such an answer runs.
-- Changed: the attachment statement covers every GPT model.
+- Added: the select for the default model on the setup page offers "Latest" with the model it stands for. A saved choice comes first, and "Latest" ends it.
+- Changed: a save that does not change the model keeps the saved choice, also when the key does not list it. A new choice the key does not list is refused, and nothing is saved.
+- Fixed: a save is refused when the key, the project or the organization was changed while it ran. A blank project or organization keeps the saved one, and the key is checked for that one.
+- Changed: an error on the setup page is shown with our own sentence.
+- Changed: the attachment statement covers GPT-4o, GPT-4.1 and every GPT model from version 5 to 9.
+- Fixed: an answer that failed, or a stream that ended early, is reported as unfinished.
 - Changed: an error of the model list is given in our own sentence.
 - Fixed: an answer of the model list that cannot be read is an error. It no longer counts as an empty list.
 - Fixed: a responses call goes out with the key its default model was found with, also when the key is replaced meanwhile.

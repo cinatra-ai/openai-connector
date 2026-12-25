@@ -24,9 +24,9 @@ import { openaiUserContent } from "../adapter/adapter-floor";
 
 const MB = 1024 * 1024;
 
-// The one rule, for every GPT model, so a newer version needs no new entry.
+// The one rule. The versions to come are in it, so a newer model needs no new entry.
 const RULE = {
-  modelPrefixes: ["gpt-"],
+  modelPrefixes: ["gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "gpt-7", "gpt-8", "gpt-9"],
   mimeTypes: [
     "application/pdf",
     "text/plain",
@@ -55,6 +55,18 @@ describe("the adapter's attachment input statement", () => {
   it("passes the SDK check whole, and the host reads the same rule back", () => {
     const checked = validateLlmAttachmentInput(statement());
     expect(checked).toEqual({ ok: true, value: { rules: [RULE] } });
+  });
+
+  it.each([
+    ["gpt-6.3-astra", true],
+    ["gpt-5.5", true],
+    ["gpt-4o-mini", true],
+    ["gpt-4", false],
+    ["gpt-4-turbo-preview", false],
+    ["gpt-3.5-turbo", false],
+    ["gpt-oss-120b", false],
+  ])("for %s a file is taken: %s", (model, taken) => {
+    expect(statement().rules[0].modelPrefixes.some((prefix) => model.startsWith(prefix))).toBe(taken);
   });
 
   it("names no media type twice, and a file handed back with the stated label reaches the request", () => {
