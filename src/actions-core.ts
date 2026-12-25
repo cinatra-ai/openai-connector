@@ -16,6 +16,7 @@ import { z } from "zod";
 import { getOpenAIDeps } from "./deps";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
+  KEY_REPLACED_MESSAGE,
   OPENAI_PARTIAL_SAVE_NOTICE_CODE,
   sanitizeConnectionServiceFailure,
 } from "./partial-save-outcome";
@@ -218,6 +219,13 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
 
     if (!configuredConnection?.apiKey) {
       redirect(`${errorRedirectTo}?error=${encodeURIComponent("Connect OpenAI before saving the OpenAI settings.")}`);
+    }
+
+    // Another person can replace the key while this save reads the list of the saved one.
+    if (!apiKey && getOpenAIDeps().readOpenAIConnection()?.apiKey !== existing?.apiKey) {
+      redirect(
+        `${errorRedirectTo}?error=${encodeURIComponent(KEY_REPLACED_MESSAGE)}`,
+      );
     }
 
     await getOpenAIDeps().updateOpenAIConnection({

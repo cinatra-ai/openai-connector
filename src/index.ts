@@ -4,7 +4,7 @@ import { resolveLoggingEnabled } from "./logging-policy";
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
 import { getOpenAIDeps } from "./deps";
 import type { OpenAIServiceTier } from "./openai-connection-types";
-import { latestOpenAIModel } from "./latest-model";
+import { keepLatestFrom, latestOpenAIModel } from "./latest-model";
 import { effortFor, outputLimitFor, serviceTierFor } from "./model-rules";
 
 // Re-exported from the cycle-safe leaf (./log-capture-channel) — defining the
@@ -387,21 +387,8 @@ export async function listAvailableOpenAIModels(input: {
     throw new Error("OpenAI is not connected.");
   }
 
-  await writeOpenAILogFile({
-    label: "openai-model-list",
-    kind: "request",
-    body: JSON.stringify(
-      {
-        endpoint: "https://api.openai.com/v1/models",
-        method: "GET",
-        projectId: resolvedConnection.projectId ?? null,
-        organizationId: resolvedConnection.organizationId ?? null,
-      },
-      null,
-      2,
-    ),
-  });
-
+  // Not in the request log: OpenAI's refusal can quote the key, and the time limit
+  // of the caller's signal has to cover the whole read.
   const response = await fetch("https://api.openai.com/v1/models", {
     method: "GET",
     headers: buildOpenAIRequestHeaders({
@@ -414,11 +401,6 @@ export async function listAvailableOpenAIModels(input: {
   });
 
   const rawBody = await response.text();
-  await writeOpenAILogFile({
-    label: "openai-model-list",
-    kind: "response",
-    body: rawBody,
-  });
   const payload = parseJsonResponseBody<OpenAIModelListResponse>(rawBody) ?? {};
 
   if (!response.ok) {
@@ -427,10 +409,14 @@ export async function listAvailableOpenAIModels(input: {
     });
   }
 
-  return (payload.data ?? [])
+  const models = (payload.data ?? [])
     .map((model) => model.id?.trim())
     .filter((model): model is string => Boolean(model))
     .sort((left, right) => left.localeCompare(right));
+  // Whoever reads the list, the latest model of the key comes from it from then on.
+  const { apiKey, projectId, organizationId } = resolvedConnection;
+  keepLatestFrom({ apiKey, projectId, organizationId }, models);
+  return models;
 }
 
 function parseJsonResponseBody<T>(rawBody: string): T | null {

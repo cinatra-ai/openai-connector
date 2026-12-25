@@ -64,3 +64,6 @@ export function sanitizeConnectionServiceFailure(message: unknown, apiKey?: stri
   if (!out || out === "[REDACTED]") return GENERIC;
   return out.length > MAX_REASON_LENGTH ? `${out.slice(0, MAX_REASON_LENGTH - 1)}…` : out;
 }
+
+/** Why a save was refused whose key another person replaced while it ran. */
+export const KEY_REPLACED_MESSAGE = "Nothing was saved: the OpenAI key was replaced meanwhile. Save again.";

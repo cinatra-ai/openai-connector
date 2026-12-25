@@ -8,6 +8,10 @@ import { DECLARED_DEFAULT_OPENAI_MODEL, newestAstraModel } from "./model-rules";
 const READ_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const READ_TIMEOUT_MS = 5_000;
 
+/** The project and the organization count as part of the key, because each has a list
+ *  of its own. */
+type OpenAIKey = { apiKey: string; projectId?: string; organizationId?: string };
+
 type Latest = {
   /** The last answer of the list; until there is one, the declared default. */
   model: string;
@@ -27,47 +31,54 @@ function failureClass(error: unknown): string {
   return error instanceof Error ? error.name : "unknown error";
 }
 
-async function readNewestListed(
-  listModels: (signal: AbortSignal) => Promise<string[]>,
-): Promise<string | null> {
-  try {
-    const newest = newestAstraModel(await listModels(AbortSignal.timeout(READ_TIMEOUT_MS)));
-    if (!newest) {
-      console.warn(
-        "[openai-connector] no model in OpenAI's list belongs to the default class; the last known one stays.",
-      );
-    }
-    return newest;
-  } catch (error) {
-    console.warn(
-      "[openai-connector] OpenAI's model list could not be read; the last known latest model stays:",
-      failureClass(error),
-    );
-    return null;
-  }
-}
-
-/** The latest model for this key. The project and the organization count as part
- *  of the key, because each has a list of its own. The first call of the process
- *  and then one call a day read the list. Never throws. */
-export async function latestOpenAIModel(
-  key: { apiKey: string; projectId?: string; organizationId?: string },
-  listModels: (signal: AbortSignal) => Promise<string[]>,
-): Promise<string> {
+function latestFor(key: OpenAIKey): Latest {
   const id = JSON.stringify([key.apiKey, key.projectId ?? "", key.organizationId ?? ""]);
   let latest = latestByKey.get(id);
   if (!latest) {
     latest = { model: DECLARED_DEFAULT_OPENAI_MODEL, readAt: null, reading: null };
     latestByKey.set(id, latest);
   }
-  const entry = latest;
-  if (!entry.reading && (entry.readAt === null || performance.now() - entry.readAt >= READ_INTERVAL_MS)) {
-    entry.reading = readNewestListed(listModels).then((newest) => {
-      if (newest) entry.model = newest;
-      entry.readAt = performance.now();
-      entry.reading = null;
-    });
+  return latest;
+}
+
+/** Takes the latest model of the key from a list that was read. */
+export function keepLatestFrom(key: OpenAIKey, listed: string[]): void {
+  const latest = latestFor(key);
+  const newest = newestAstraModel(listed);
+  if (newest) {
+    latest.model = newest;
+  } else {
+    console.warn(
+      "[openai-connector] no model in OpenAI's list belongs to the default class; the last known one stays.",
+    );
   }
-  await entry.reading;
-  return entry.model;
+  latest.readAt = performance.now();
+}
+
+/** The latest model for this key. The first call of the process and then one call a
+ *  day read the list through `readList`, which hands it to `keepLatestFrom`. Never
+ *  throws. */
+export async function latestOpenAIModel(
+  key: OpenAIKey,
+  readList: (signal: AbortSignal) => Promise<unknown>,
+): Promise<string> {
+  const latest = latestFor(key);
+  if (!latest.reading && (latest.readAt === null || performance.now() - latest.readAt >= READ_INTERVAL_MS)) {
+    latest.reading = readList(AbortSignal.timeout(READ_TIMEOUT_MS))
+      .then(
+        () => {},
+        (error) => {
+          latest.readAt = performance.now();
+          console.warn(
+            "[openai-connector] OpenAI's model list could not be read; the last known latest model stays:",
+            failureClass(error),
+          );
+        },
+      )
+      .finally(() => {
+        latest.reading = null;
+      });
+  }
+  await latest.reading;
+  return latest.model;
 }

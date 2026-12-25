@@ -33,6 +33,7 @@ type Row = {
   projectId?: string;
   defaultModel?: string;
   serviceTier?: "default" | "flex" | "priority";
+  loggingEnabled?: boolean;
 };
 
 let row: Row;
@@ -42,6 +43,8 @@ let listGate: Promise<void>;
 /** The key of each list read. */
 let listReads: Array<string | null>;
 let requests: Array<Record<string, unknown>>;
+/** The host's store of the request log. */
+const capture = vi.fn(async (_channel: string, _entry: unknown): Promise<void> => {});
 /** How OpenAI answers a responses call. */
 let answer: (body: Record<string, unknown>) => Response;
 let createAdapter: () => Promise<LlmProviderAdapter | null>;
@@ -130,7 +133,7 @@ async function startProcess() {
         actions[action.id] = action.handler;
       },
     },
-    logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+    logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, capture },
   } as never);
   uiAction = (id, input = {}) => actions[id](input);
 }
@@ -143,6 +146,7 @@ beforeEach(async () => {
   listGate = Promise.resolve();
   listReads = [];
   requests = [];
+  capture.mockReset().mockResolvedValue(undefined);
   answer = () => json(response([message("ok")]));
   vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
     if (new URL(String(input)).pathname === "/v1/models") {
@@ -272,6 +276,21 @@ describe("the default model of a connection without a chosen model", () => {
     expect(timeout.mock.calls).toEqual([[5_000]]);
   });
 
+  it("neither waits for the request log nor writes to it", async () => {
+    capture.mockReturnValue(new Promise(() => {}));
+    row = { apiKey: "made-up-key", loggingEnabled: true };
+    expect(await defaultModel()).toBe("gpt-6.3-astra");
+    listed = "unreadable";
+    vi.advanceTimersByTime(DAY_MS);
+    expect(await defaultModel()).toBe("gpt-6.3-astra");
+    expect(listReads).toHaveLength(2);
+    expect(capture).not.toHaveBeenCalled();
+    // The log is on: a call to a model writes to it.
+    capture.mockResolvedValue(undefined);
+    await (await createAdapter())!.generate({ system: "s", prompt: "u" });
+    expect(capture).toHaveBeenCalled();
+  });
+
   it("leaves the key out of the log line about a failed read", async () => {
     listed = "unreadable";
     await defaultModel();
@@ -307,6 +326,20 @@ describe("the default model of a connection without a chosen model", () => {
     open();
     expect(await late).toBe("gpt-9.1-astra");
     expect(await defaultModel()).toBe("gpt-7-astra");
+  });
+
+  it("is found by the read of the select too, which is the only one", async () => {
+    listed = "unreadable";
+    await defaultModel();
+    listed = [...LISTED, "gpt-9.1-astra"];
+    const { options } = (await uiAction("listModels")) as { options: Array<{ label: string }> };
+    expect(options[0].label).toContain("gpt-9.1-astra");
+    expect(await defaultModel()).toBe("gpt-9.1-astra");
+    expect(listReads).toHaveLength(2);
+    await startProcess();
+    await uiAction("listModels");
+    await defaultModel();
+    expect(listReads).toHaveLength(3);
   });
 
   it("is not asked for without a key", async () => {
@@ -348,6 +381,17 @@ describe("a chosen model", () => {
     expect(await defaultModel()).toBe("gpt-6.3-astra");
   });
 
+  it("is not made when the key is replaced while its list is read", async () => {
+    const { opened, open } = gate();
+    listGate = opened;
+    const saved = uiAction("saveConnection", { defaultModel: "gpt-5.5" });
+    await vi.waitFor(() => expect(listReads).toHaveLength(1));
+    row = { ...row, apiKey: "other-made-up-key" };
+    open();
+    expect(await saved).toMatchObject({ banner: "error", message: expect.stringContaining("replaced meanwhile") });
+    expect(row).toMatchObject({ apiKey: "other-made-up-key", defaultModel: "" });
+  });
+
   it("ends when the key does not list it", async () => {
     row = { apiKey: "made-up-key", defaultModel: "gpt-5.5" };
     listed = ["gpt-6.3-astra"];
@@ -381,7 +425,7 @@ describe("effort, output limit and tier of a call", () => {
   it.each([
     ["gpt-6.3-astra", 80, 25_080],
     ["gpt-6.3-astra", 120_000, 128_000],
-    ["gpt-6.3-astra", 200_000, 200_000],
+    ["gpt-6.3-astra", 200_000, 128_000],
     ["gpt-4o", 80, 80],
     ["something-else", 80, 80],
     ["gpt-6.3-astra", undefined, undefined],

@@ -106,7 +106,7 @@ export const MAX_OUTPUT_TOKENS = 128_000;
  */
 export function outputLimitFor(model: string, answerLimit: number): number {
   if (!thinks(model)) return answerLimit;
-  return Math.max(answerLimit, Math.min(answerLimit + THINKING_RESERVE_TOKENS, MAX_OUTPUT_TOKENS));
+  return Math.min(answerLimit + THINKING_RESERVE_TOKENS, MAX_OUTPUT_TOKENS);
 }
 
 /**

@@ -266,6 +266,8 @@ export function register(ctx: ExtensionHostContext): void {
       createAdapter: async () => {
         const connection = await getConfiguredOpenAIConnection();
         if (!connection) return null;
+        // The adapter keeps this model. The host asks for a new adapter for every
+        // task, so a newer model counts from the next task on.
         const defaultModel = await resolveOpenAIDefaultModel(connection);
         return createOpenAIProviderAdapter({ ...connection, defaultModel });
       },

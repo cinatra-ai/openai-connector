@@ -43,6 +43,7 @@ import { getOpenAIDeps } from "./deps";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import type { OpenAIManageGuard } from "./actions-core";
 import {
+  KEY_REPLACED_MESSAGE,
   OPENAI_PARTIAL_SAVE_BANNER,
   OPENAI_PARTIAL_SAVE_NOTICE_CODE,
 } from "./partial-save-outcome";
@@ -64,6 +65,7 @@ export type OpenAIConnectionActions = {
 export type BannerResult = {
   banner: "saved" | "cleared" | "error" | typeof OPENAI_PARTIAL_SAVE_BANNER;
   error?: string;
+  message?: string;
 };
 
 /**
@@ -208,7 +210,12 @@ async function runWrite(
       // Treating an empty message as success would hide a real failure.
       const errMsg = errorMessageFromLocation(location);
       if (errMsg !== null) {
-        return { banner: "error", error: errMsg || "Unable to save the OpenAI settings." };
+        return {
+          banner: "error",
+          error: errMsg || "Unable to save the OpenAI settings.",
+          // The page shows this one. A text of OpenAI stays out: it can quote the key.
+          ...(errMsg === KEY_REPLACED_MESSAGE ? { message: errMsg } : {}),
+        };
       }
       // A SUCCESS target carrying the degraded-save notice is a partial save, not
       // a clean one (cinatra#2094 F9).
@@ -243,8 +250,9 @@ export function registerOpenAIUiActions(
     id: "listModels",
     handler: async (): Promise<{ options: Array<{ value: string; label: string }> }> => {
       await requireManage();
-      const models = filterSelectableOpenAIModels(await listAvailableOpenAIModels({}));
       const connection = await getConfiguredOpenAIConnection();
+      // This read also says which model is the latest.
+      const models = filterSelectableOpenAIModels(await listAvailableOpenAIModels({ ...connection }));
       const latest = await resolveOpenAIDefaultModel({ ...connection, defaultModel: undefined });
       return {
         options: [
