@@ -37,6 +37,7 @@ type Row = {
   defaultModel?: string;
   serviceTier?: "default" | "flex" | "priority";
   loggingEnabled?: boolean;
+  lastValidatedAt?: string;
 };
 
 let row: Row;
@@ -105,7 +106,7 @@ async function startProcess() {
       // Like the host's store: a missing value keeps the saved one.
       update: async (input: Row) => {
         const given = Object.entries(input).filter(([, value]) => value !== undefined);
-        row = { ...row, ...Object.fromEntries(given) };
+        row = { ...row, ...Object.fromEntries(given), lastValidatedAt: "now" };
       },
       clear: async () => {
         row = { defaultModel: row.defaultModel };
@@ -456,8 +457,11 @@ describe("a chosen model", () => {
 
   it("is not made by a first save that names none", async () => {
     row = {};
+    // The form loads the options of the select again when the shown model changes.
+    expect(await uiAction("currentConfig")).not.toHaveProperty("defaultModel");
     await uiAction("saveConnection", { apiKey: "made-up-key" });
     expect(row).toMatchObject({ apiKey: "made-up-key", defaultModel: "" });
+    expect(await uiAction("currentConfig")).toMatchObject({ defaultModel: "latest" });
     expect(await defaultModel()).toBe("gpt-6.3-astra");
   });
 
@@ -522,6 +526,31 @@ describe("a chosen model", () => {
   });
 });
 
+describe("a save without a new key, when the connection service holds another one than the stored row", () => {
+  beforeEach(() => {
+    row = { apiKey: "former-made-up-key", defaultModel: "" };
+    serviceKey = "made-up-service-key";
+  });
+
+  it("reads the list with the key of the calls, as the select does", async () => {
+    const { options } = (await uiAction("listModels")) as { options: Array<{ value: string }> };
+    expect(options.map(({ value }) => value)).toContain("gpt-6.2-sol");
+    expect(await uiAction("saveConnection", { defaultModel: "gpt-6.2-sol" })).toEqual({ banner: "saved" });
+    expect(new Set(listReads)).toEqual(new Set(["Bearer made-up-service-key"]));
+    // The stored key is not replaced by the other one, and not lost.
+    expect(row).toMatchObject({ apiKey: "former-made-up-key", defaultModel: "gpt-6.2-sol" });
+  });
+
+  it("is told that the saved key cannot be read, and nothing is saved", async () => {
+    const deps = (await import("../index")).getOpenAIDeps();
+    vi.spyOn(deps.nango, "getCredentials").mockRejectedValue(new Error("no such key: made-up-key"));
+    expect(await uiAction("saveConnection", { defaultModel: "gpt-6.2-sol" })).toMatchObject({
+      message: "Unable to validate the OpenAI API connection.",
+    });
+    expect(row.defaultModel).toBe("");
+  });
+});
+
 describe("a save while another person changes the connection", () => {
   const during = async (fields: Row, change: Partial<Row>) => {
     row = { apiKey: "made-up-key", projectId: "proj_1", defaultModel: "" };
@@ -557,6 +586,19 @@ describe("a save while another person changes the connection", () => {
     });
     expect(await uiAction("saveConnection", { defaultModel: "gpt-5.5" })).toMatchObject({ banner: "error" });
     expect(row).toEqual({ apiKey: "made-up-key", projectId: "proj_2", defaultModel: "" });
+  });
+
+  it("is refused when the connection service gets another key, which the stored row does not show", async () => {
+    row = { apiKey: "former-made-up-key", projectId: "proj_1", defaultModel: "" };
+    serviceKey = "made-up-service-key";
+    const { opened, open } = gate();
+    listGate = opened;
+    const saved = uiAction("saveConnection", { defaultModel: "gpt-5.5" });
+    await vi.waitFor(() => expect(listReads).toHaveLength(1));
+    serviceKey = "other-made-up-key";
+    open();
+    expect(await saved).toMatchObject({ banner: "error", message: expect.stringContaining("Reload the page and save again.") });
+    expect(row).toEqual({ apiKey: "former-made-up-key", projectId: "proj_1", defaultModel: "" });
   });
 
   it("passes when the other person made the same connection", async () => {
@@ -781,7 +823,7 @@ describe("an error of OpenAI", () => {
     const unchecked = "Unable to validate the OpenAI API connection.";
     expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: unchecked, message: unchecked });
     row = { apiKey: "made-up-key", defaultModel: "" };
-    expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: "Unable to save the OpenAI settings." });
+    expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: unchecked, message: unchecked });
   });
 
   /** Every method of the adapter that asks OpenAI for something, and how a caller hears its error. */

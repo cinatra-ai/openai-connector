@@ -99,16 +99,24 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const submittedModel = parsed.defaultModel === LATEST_MODEL_OPTION ? "" : parsed.defaultModel || undefined;
     const newModel = submittedModel === (existing?.defaultModel ?? "") ? undefined : submittedModel;
 
+    // The saved key: the one the calls use, which the connection service can hold while
+    // the stored row still has a former one. A save with a new key replaces it and does
+    // not ask the service, which can be out of reach.
+    const savedKey = async () =>
+      apiKey
+        ? getOpenAIDeps().readOpenAIConnection()?.apiKey
+        : (await getConfiguredOpenAIConnection())?.apiKey;
     // Another person can change the connection while this save works with the one it
     // read. The key, the project and the organization count together, because the list
     // of models is theirs. A connection that already is what this save writes is fine.
-    const scopeOf = (from: { apiKey?: string; projectId?: string; organizationId?: string } | null | undefined) =>
-      JSON.stringify([from?.apiKey || "", from?.projectId || "", from?.organizationId || ""]);
-    const refuseWhenReplaced = () => {
-      const current = scopeOf(getOpenAIDeps().readOpenAIConnection());
+    const scopeOf = (...scope: Array<string | undefined>) => JSON.stringify(scope.map((part) => part || ""));
+    const refuseWhenReplaced = async (keyAtStart: string | undefined) => {
+      const key = await savedKey();
+      const row = getOpenAIDeps().readOpenAIConnection();
+      const current = scopeOf(key, row?.projectId, row?.organizationId);
       if (
-        current !== scopeOf(existing) &&
-        current !== scopeOf({ apiKey: apiKey || existing?.apiKey, projectId, organizationId })
+        current !== scopeOf(keyAtStart, existing?.projectId, existing?.organizationId) &&
+        current !== scopeOf(apiKey || keyAtStart, projectId, organizationId)
       ) {
         redirect(`${errorRedirectTo}?error=${encodeURIComponent(CONNECTION_REPLACED_MESSAGE)}`);
       }
@@ -122,10 +130,12 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     // BEFORE this check, so a validation failure could still leave a readable
     // pointer).
     let availableModels: string[];
+    let keyAtStart: string | undefined;
 
     try {
+      keyAtStart = await savedKey();
       availableModels = await listAvailableOpenAIModels({
-        apiKey: apiKey || existing?.apiKey,
+        apiKey: apiKey || keyAtStart,
         projectId,
         organizationId,
       });
@@ -141,7 +151,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     }
     // Before the new key reaches the connection service: from there on this save writes
     // the whole connection it checked.
-    refuseWhenReplaced();
+    if (apiKey) await refuseWhenReplaced(keyAtStart);
 
     // Only NOW persist a new key to Nango — verify-before-persist: the sync
     // imports WITHOUT the auto-pointer, readback-verifies, and commits the
@@ -240,7 +250,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
 
     const configuredConnection = await getConfiguredOpenAIConnection({
       ...existing,
-      apiKey: apiKey || existing?.apiKey,
+      apiKey: apiKey || keyAtStart,
       projectId,
       organizationId,
       serviceTier: parsed.serviceTier || defaultServiceTier,
@@ -250,11 +260,12 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
       redirect(`${errorRedirectTo}?error=${encodeURIComponent("Connect OpenAI before saving the OpenAI settings.")}`);
     }
 
-    // Again right before the write, because the saved key was looked up meanwhile.
-    if (!apiKey) refuseWhenReplaced();
+    // Right before the write: from here on nothing is waited for.
+    if (!apiKey) await refuseWhenReplaced(keyAtStart);
 
     await getOpenAIDeps().updateOpenAIConnection({
-      apiKey: apiKey || existing?.apiKey,
+      // Without a new key the host store keeps the one it holds.
+      apiKey: apiKey || undefined,
       projectId,
       organizationId,
       serviceTier: parsed.serviceTier || defaultServiceTier,

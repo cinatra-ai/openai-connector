@@ -12,6 +12,7 @@ All notable changes to this project are documented here. This project adheres to
 - Changed: an answer that was cut off is reported: `status` and `incompleteReason` carry what OpenAI says, a stream ends with an error, and no tool call of such an answer runs.
 - Added: the select for the default model on the setup page offers "Latest" with the model it stands for. A saved choice comes first, and "Latest" ends it.
 - Changed: a save that does not change the model keeps the saved choice, also when the key does not list it. A new choice the key does not list is refused, and nothing is saved.
+- Fixed: a save without a new key checks the model with the key the calls use. The connection service can hold another one than the stored row.
 - Fixed: a save is refused when the key, the project or the organization was changed while it ran. A blank project or organization keeps the saved one, and the key is checked for that one.
 - Changed: an error on the setup page is shown with our own sentence.
 - Changed: the attachment statement covers GPT-4o, GPT-4.1 and every GPT model from version 5 to 9.

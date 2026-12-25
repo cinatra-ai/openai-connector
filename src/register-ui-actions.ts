@@ -306,7 +306,10 @@ export function registerOpenAIUiActions(
       if (connection?.projectId) out.projectId = connection.projectId;
       if (connection?.organizationId) out.organizationId = connection.organizationId;
       out.serviceTier = connection?.serviceTier ?? getDefaultOpenAIServiceTier();
-      out.defaultModel = connection?.defaultModel || LATEST_MODEL_OPTION;
+      // "Latest" only with a saved key: the form loads the options of the select again
+      // when this value changes, so the select fills after the first key is saved.
+      if (connection?.defaultModel) out.defaultModel = connection.defaultModel;
+      else if (isOpenAIConnectionReady(connection ?? undefined)) out.defaultModel = LATEST_MODEL_OPTION;
       return out;
     },
   });

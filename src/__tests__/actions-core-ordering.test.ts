@@ -250,6 +250,11 @@ describe("saveConnection — validate-before-persist ordering", () => {
     expect(idx.listAvailableOpenAIModels).toHaveBeenCalledTimes(1);
     expect(idx.syncOpenAIConnectionToNango).toHaveBeenCalledTimes(1);
     expect(updateOpenAIConnection).toHaveBeenCalledTimes(1);
+    // The saved key is not asked for before the new one is stored: the service that keeps
+    // it can be out of reach.
+    expect(idx.getConfiguredOpenAIConnection.mock.invocationCallOrder[0]).toBeGreaterThan(
+      idx.syncOpenAIConnectionToNango.mock.invocationCallOrder[0],
+    );
     // validate -> sync -> DB update
     expect(idx.listAvailableOpenAIModels.mock.invocationCallOrder[0]).toBeLessThan(
       idx.syncOpenAIConnectionToNango.mock.invocationCallOrder[0],
