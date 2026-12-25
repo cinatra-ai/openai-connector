@@ -45,6 +45,8 @@ let row: Row;
 let listed: string[] | "unreadable" | (() => Response);
 /** The key the connection service keeps; it counts before the one of the row. */
 let serviceKey: string | null;
+/** The key that service keeps in its cache. */
+let cachedServiceKey: string | null;
 /** A list read waits for this, so a test can act while the read is under way. */
 let listGate: Promise<void>;
 /** The key of each list read. */
@@ -119,7 +121,10 @@ async function startProcess() {
     "nango-system": {
       isNangoConfigured: () => serviceKey !== null,
       getPrimarySavedNangoConnection: () => ({ providerConfigKey: "p", connectionId: "c" }),
-      getNangoCredentials: async () => ({ apiKey: serviceKey }),
+      // Answers from its cache, when that holds a key, unless the caller asks for a fresh read.
+      getNangoCredentials: async (_provider: string, _connection: string, opts?: { forceRefresh?: boolean }) => ({
+        apiKey: opts?.forceRefresh ? serviceKey : (cachedServiceKey ?? serviceKey),
+      }),
       deleteNangoConnection: async () => {},
       clearNangoConnectionRecords: async () => {},
       providerConfigKeys: {},
@@ -158,6 +163,7 @@ beforeEach(async () => {
   requests = [];
   requestKeys = [];
   serviceKey = null;
+  cachedServiceKey = null;
   capture.mockReset().mockResolvedValue(undefined);
   answer = () => json(response([message("ok")]));
   vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
@@ -457,8 +463,8 @@ describe("a chosen model", () => {
 
   it("is not made by a first save that names none", async () => {
     row = {};
-    // The form loads the options of the select again when the shown model changes.
-    expect(await uiAction("currentConfig")).not.toHaveProperty("defaultModel");
+    expect(await uiAction("currentConfig")).toMatchObject({ defaultModel: "latest" });
+    expect(listReads).toEqual([]);
     await uiAction("saveConnection", { apiKey: "made-up-key" });
     expect(row).toMatchObject({ apiKey: "made-up-key", defaultModel: "" });
     expect(await uiAction("currentConfig")).toMatchObject({ defaultModel: "latest" });
@@ -541,6 +547,13 @@ describe("a save without a new key, when the connection service holds another on
     expect(row).toMatchObject({ apiKey: "former-made-up-key", defaultModel: "gpt-6.2-sol" });
   });
 
+  it("reads the list with the key another person has just saved, not with a cached one", async () => {
+    cachedServiceKey = "earlier-made-up-key";
+    await uiAction("listModels");
+    expect(await uiAction("saveConnection", { defaultModel: "gpt-6.2-sol" })).toEqual({ banner: "saved" });
+    expect(new Set(listReads)).toEqual(new Set(["Bearer made-up-service-key"]));
+  });
+
   it("is told that the saved key cannot be read, and nothing is saved", async () => {
     const deps = (await import("../index")).getOpenAIDeps();
     vi.spyOn(deps.nango, "getCredentials").mockRejectedValue(new Error("no such key: made-up-key"));
@@ -588,7 +601,8 @@ describe("a save while another person changes the connection", () => {
     expect(row).toEqual({ apiKey: "made-up-key", projectId: "proj_2", defaultModel: "" });
   });
 
-  it("is refused when the connection service gets another key, which the stored row does not show", async () => {
+  it.each([null, "made-up-service-key"])("is refused when the connection service gets another key, which the stored row does not show (cached: %s)", async (cached) => {
+    cachedServiceKey = cached;
     row = { apiKey: "former-made-up-key", projectId: "proj_1", defaultModel: "" };
     serviceKey = "made-up-service-key";
     const { opened, open } = gate();

@@ -177,7 +177,7 @@ describe("getConfiguredOpenAIConnection — pointer-gated read (finding 1)", () 
       credentials: { apiKey: "sk-live" },
     });
     await expect(getConfiguredOpenAIConnection()).resolves.toMatchObject({ apiKey: "sk-live" });
-    expect(nango.getCredentials).toHaveBeenCalledWith("pck-1", "cid-1");
+    expect(nango.getCredentials).toHaveBeenCalledWith("pck-1", "cid-1", undefined);
   });
 
   it("falls back to the validated DB-stored key when there is no Nango pointer", async () => {
