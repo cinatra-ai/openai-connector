@@ -92,6 +92,20 @@ describe("saveConnection — validate-before-persist ordering", () => {
     expect(updateOpenAIConnection).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["the page of the providers, with its window open", {}, "/configuration/llm", { modal: "openai" }],
+    ["the setup", { redirectTo: "/setup/ai" }, "/setup/ai", {}],
+  ])("a refused save returns to %s, and the address carries the reason", async (_case, fields, pathname, kept) => {
+    idx.listAvailableOpenAIModels.mockRejectedValueOnce(new Error("invalid key"));
+    const refused = await actions.saveConnection(formData({ apiKey: "sk-bad", ...fields })).catch((error) => error);
+    const address = new URL(refused.redirectUrl, "https://cinatra.example");
+    expect(address.pathname).toBe(pathname);
+    expect(Object.fromEntries(address.searchParams)).toEqual({
+      ...kept,
+      error: "Unable to validate the OpenAI API connection.",
+    });
+  });
+
   // ---- cinatra#2094 F9 -----------------------------------------------------
   it("F9: an UNREACHABLE connection service clears the pointer and still saves the validated key", async () => {
     idx.listAvailableOpenAIModels.mockResolvedValueOnce(["gpt-5.5"]);
