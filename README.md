@@ -5,7 +5,7 @@ Connect OpenAI so every agent in your workspace can run on GPT models. Holds you
 ## Works with
 
 - Cinatra AI platform
-- OpenAI Responses API (GPT models, e.g. `gpt-5.5`) via your own API key
+- OpenAI Responses API (GPT models; without a choice the newest Astra model) via your own API key
 
 ## Capabilities
 

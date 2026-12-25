@@ -112,7 +112,7 @@ const STRUCTURED: LlmBatchV2Request = {
 
 /** What core's bridge renders for {@link STRUCTURED} at the adapter default. */
 const CANONICAL_STRUCTURED_BODY = {
-  model: "gpt-5.5",
+  model: "gpt-4o",
   messages: [{ role: "user", content: "score it" }],
   max_completion_tokens: 128,
   temperature: 0.2,
@@ -237,7 +237,13 @@ describe("toOpenAIBatchBody — the mirror of core's canonical builder", () => {
   });
 
   it("emits response_format.json_schema and carries temperature + maxTokens", () => {
-    expect(toOpenAIBatchBody(STRUCTURED, "gpt-5.5")).toEqual(CANONICAL_STRUCTURED_BODY);
+    expect(toOpenAIBatchBody(STRUCTURED, "gpt-4o")).toEqual(CANONICAL_STRUCTURED_BODY);
+  });
+
+  it("gives a model that thinks medium effort and room for the thinking, and no temperature", () => {
+    const body = toOpenAIBatchBody({ ...STRUCTURED, temperature: 0 }, "gpt-6.3-astra");
+    expect(body).toMatchObject({ max_completion_tokens: 128 + 25_000, reasoning_effort: "medium" });
+    expect(body).not.toHaveProperty("temperature");
   });
 
   it("emits the ALREADY-SANITIZED schema VERBATIM — the same reference, never re-sanitized", () => {
@@ -304,8 +310,8 @@ describe("toBatchInputLine — BYTE identity with core's v1 bridge", () => {
 });
 
 describe("BYTE IDENTITY at the adapter — v1 upload vs v2 upload", () => {
-  it("uploads byte-identical JSONL for the same batch through both legs", async () => {
-    const a = adapter();
+  it("uploads byte-identical JSONL for the same batch through both legs, for models that do not think", async () => {
+    const a = createOpenAIProviderAdapter({ apiKey: "sk-test", defaultModel: "gpt-4o" });
 
     // v1: the caller (core's bridge) hands over pre-rendered canonical bodies.
     await a.submitBatch!({

@@ -12,6 +12,7 @@ import { register } from "../register";
 // Every model the connector offers. Each states the batch multiplier and nothing
 // else: the text price comes from the price list.
 const PINNED = [
+  "gpt-6.3-astra",
   "gpt-5.5",
   "gpt-5.4",
   "gpt-5.4-mini",
@@ -51,7 +52,12 @@ function statedPrices(): () => Price[] {
 
 describe("readPricing: the prices this connector states", () => {
   it("states exactly the batch multiplier 0.5 for the pinned models", () => {
-    expect(statedPrices()()).toEqual(PINNED.map((model) => ({ model, batchMultiplier: 0.5, asOf: "2026-08-09" })));
+    expect(statedPrices()()).toEqual(PINNED.map((model) => ({
+        model,
+        batchMultiplier: 0.5,
+        asOf: model === "gpt-6.3-astra" ? "2026-12-25" : "2026-08-09",
+      })),
+    );
   });
 
   it("states no text rate, so the price list stays in charge of the text price", () => {

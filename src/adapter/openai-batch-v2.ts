@@ -17,13 +17,14 @@
  * neutral descriptors in, the same native bodies out, file handling pushed
  * back inside the adapter where it belongs.
  *
- * THE LOAD-BEARING INVARIANT — BYTE IDENTITY. Core can already serve the
+ * BYTE IDENTITY FOR MODELS THAT DO NOT THINK. Core can already serve the
  * neutral API on OpenAI through its v1 BRIDGE
- * (`packages/llm/src/batch-v2.ts#toV1CanonicalChatCompletionsBody`). This
- * adapter must therefore produce, for the same descriptor, the SAME native
- * JSONL the bridge produces — byte for byte, key order included — or the same
- * batch would be billed and answered differently depending on which leg
- * happened to run. {@link toOpenAIBatchBody} is a deliberate mirror of that
+ * (`packages/llm/src/batch-v2.ts#toV1CanonicalChatCompletionsBody`), but
+ * prefers this surface wherever an adapter declares it. For the same descriptor
+ * this adapter produces the SAME native JSONL as the bridge — byte for byte, key
+ * order included. For a model that thinks it differs on purpose: only the adapter
+ * knows how much room the thinking takes and which effort the model accepts
+ * (cinatra#6978). {@link toOpenAIBatchBody} is a deliberate mirror of that
  * core builder (same field order, same `max_completion_tokens`, same
  * `response_format` shape, same 4096 default) and the pinned literal in
  * `src/__tests__/openai-batch-v2.test.ts` is copied verbatim from core's own
@@ -42,6 +43,7 @@
  * connector.
  */
 import type { Batch, BatchRequestCounts } from "openai/resources/batches";
+import { effortFor, outputLimitFor, thinks } from "../model-rules";
 import type {
   LlmBatchOutputLine,
   LlmBatchStatus,
@@ -58,10 +60,9 @@ import type {
 /**
  * Output-token ceiling used when a descriptor pins none.
  *
- * PINNED to core's `BATCH_V2_DEFAULT_MAX_TOKENS`. It is not "a sensible
- * default" — it is a byte of the request body, so a different value here would
- * make the v2 leg emit different JSONL than the v1 bridge for the identical
- * descriptor.
+ * PINNED to core's `BATCH_V2_DEFAULT_MAX_TOKENS`, so that the v2 leg and the v1
+ * bridge give the same answer the same length. It means the answer: a model that
+ * thinks gets room for the thinking on top.
  */
 export const OPENAI_BATCH_V2_DEFAULT_MAX_TOKENS = 4096;
 
@@ -81,11 +82,12 @@ export const OPENAI_BATCH_INPUT_FILENAME = "batch-input.jsonl";
 /**
  * Neutral descriptor → the native `/v1/chat/completions` body.
  *
- * MIRRORS core's `toV1CanonicalChatCompletionsBody` exactly, including the KEY
- * ORDER, because JSON.stringify serializes in insertion order and the JSONL
- * bytes are the contract:
+ * MIRRORS core's `toV1CanonicalChatCompletionsBody`, including the KEY ORDER,
+ * because JSON.stringify serializes in insertion order and the JSONL bytes are
+ * the contract. For a model that thinks it adds the effort, gives the output
+ * limit room for the thinking and sends no temperature (`../model-rules`):
  *
- *   model → messages → max_completion_tokens → temperature? → response_format?
+ *   model → messages → max_completion_tokens → reasoning_effort? → temperature? → response_format?
  *
  * `system` becomes the FIRST message with role `"system"` (Chat Completions has
  * no top-level system field). `max_completion_tokens`, not the deprecated
@@ -106,11 +108,15 @@ export function toOpenAIBatchBody(
   for (const message of request.messages) {
     messages.push({ role: message.role, content: message.content });
   }
+  const model = request.model || fallbackModel;
+  const effort = effortFor(model);
   return {
-    model: request.model ?? fallbackModel,
+    model,
     messages,
-    max_completion_tokens: request.maxTokens ?? OPENAI_BATCH_V2_DEFAULT_MAX_TOKENS,
-    ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
+    max_completion_tokens: outputLimitFor(model, request.maxTokens ?? OPENAI_BATCH_V2_DEFAULT_MAX_TOKENS),
+    ...(effort ? { reasoning_effort: effort } : {}),
+    // A model that thinks can refuse a sampling value.
+    ...(request.temperature === undefined || thinks(model) ? {} : { temperature: request.temperature }),
     ...(request.outputSchema === undefined
       ? {}
       : {
