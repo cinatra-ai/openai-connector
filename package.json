@@ -204,6 +204,7 @@
     },
     "consumes": [],
     "mcpPrimitivePrefixes": ["openai_"],
-    "connectionKeys": ["openai"]
+    "connectionKeys": ["openai"],
+    "installationWideConnectionKeys": ["openai"]
   }
 }
