@@ -198,9 +198,14 @@ export function isOpenAIConnectionReady(connection?: OpenAIConnectionConfig) {
   );
 }
 
-export async function getConfiguredOpenAIConnection(connection?: OpenAIConnectionConfig) {
+/** The connection the calls use. `forceRefresh` reads the key past the cache of the
+ *  service that keeps it, so a key another person has just saved counts. */
+export async function getConfiguredOpenAIConnection(
+  connection?: OpenAIConnectionConfig,
+  opts?: { forceRefresh?: boolean },
+) {
   const storedConnection = getOpenAIDeps().readOpenAIConnectionFromDatabase() as Partial<OpenAIConnectionConfig> | null;
-  const nangoApiKey = await getConfiguredOpenAIAPIKey();
+  const nangoApiKey = await getConfiguredOpenAIAPIKey(opts);
   const directApiKey =
     typeof connection?.apiKey === "string" && connection.apiKey.trim().length > 0
       ? connection.apiKey.trim()
@@ -264,7 +269,7 @@ function extractOpenAIApiKey(credentials: unknown): string | null {
   return null;
 }
 
-async function getConfiguredOpenAIAPIKey() {
+async function getConfiguredOpenAIAPIKey(opts?: { forceRefresh?: boolean }) {
   const { nango } = getOpenAIDeps();
   if (!nango.isConfigured()) {
     return null;
@@ -283,6 +288,7 @@ async function getConfiguredOpenAIAPIKey() {
   const credentials = await nango.getCredentials(
     savedConnection.providerConfigKey,
     savedConnection.connectionId,
+    opts,
   );
 
   return extractOpenAIApiKey(credentials);

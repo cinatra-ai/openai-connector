@@ -181,10 +181,11 @@ type OpenAIConnectionSnapshot = {
 
 const WRITE_FAILED = "Unable to save the OpenAI settings.";
 
-/** The saved connection. A failure to read it is told in our own words: the text of the
- *  service that keeps the key can quote it. */
+/** The saved connection, its key read past the cache of the connection service, which can
+ *  hold one that was replaced. A failure to read it is told in our own words: the text of
+ *  that service can quote the key. */
 async function savedConnection() {
-  return getConfiguredOpenAIConnection().catch(() => {
+  return getConfiguredOpenAIConnection(undefined, { forceRefresh: true }).catch(() => {
     throw new Error("The saved OpenAI key could not be read.");
   });
 }
@@ -306,10 +307,7 @@ export function registerOpenAIUiActions(
       if (connection?.projectId) out.projectId = connection.projectId;
       if (connection?.organizationId) out.organizationId = connection.organizationId;
       out.serviceTier = connection?.serviceTier ?? getDefaultOpenAIServiceTier();
-      // "Latest" only with a saved key: the form loads the options of the select again
-      // when this value changes, so the select fills after the first key is saved.
-      if (connection?.defaultModel) out.defaultModel = connection.defaultModel;
-      else if (isOpenAIConnectionReady(connection ?? undefined)) out.defaultModel = LATEST_MODEL_OPTION;
+      out.defaultModel = connection?.defaultModel || LATEST_MODEL_OPTION;
       return out;
     },
   });

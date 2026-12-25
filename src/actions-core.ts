@@ -105,7 +105,8 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const savedKey = async () =>
       apiKey
         ? getOpenAIDeps().readOpenAIConnection()?.apiKey
-        : (await getConfiguredOpenAIConnection())?.apiKey;
+        : // Past the cache, which can hold a key that was replaced.
+          (await getConfiguredOpenAIConnection(undefined, { forceRefresh: true }))?.apiKey;
     // Another person can change the connection while this save works with the one it
     // read. The key, the project and the organization count together, because the list
     // of models is theirs. A connection that already is what this save writes is fine.

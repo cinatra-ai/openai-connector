@@ -15,6 +15,7 @@ All notable changes to this project are documented here. This project adheres to
 - Fixed: a save without a new key checks the model with the key the calls use. The connection service can hold another one than the stored row.
 - Fixed: a save is refused when the key, the project or the organization was changed while it ran. A blank project or organization keeps the saved one, and the key is checked for that one.
 - Changed: an error on the setup page is shown with our own sentence.
+- Fixed: the setup page reads the saved key fresh, never a cached one. So the models on offer and the check of a save belong to a key another person has just saved, and a save is refused when the key changes meanwhile.
 - Changed: the attachment statement covers GPT-4o, GPT-4.1 and every GPT model from version 5 to 9.
 - Fixed: an answer that failed, or a stream that ended early, is reported as unfinished.
 - Changed: an error of the model list is given in our own sentence.
