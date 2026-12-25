@@ -3,7 +3,6 @@
 // process, one per key; nothing is stored. A list that cannot be read never stops
 // a call: the last answer of this process counts, else the declared default.
 
-import { createHash } from "node:crypto";
 import { DECLARED_DEFAULT_OPENAI_MODEL, newestAstraModel } from "./model-rules";
 
 const READ_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -18,7 +17,6 @@ type Latest = {
   reading: Promise<void> | null;
 };
 
-/** By a hash, so that no key stays in memory after it was replaced. */
 const latestByKey = new Map<string, Latest>();
 
 async function readNewestListed(
@@ -48,9 +46,7 @@ export async function latestOpenAIModel(
   key: { apiKey: string; projectId?: string; organizationId?: string },
   listModels: (signal: AbortSignal) => Promise<string[]>,
 ): Promise<string> {
-  const id = createHash("sha256")
-    .update(JSON.stringify([key.apiKey, key.projectId ?? "", key.organizationId ?? ""]))
-    .digest("hex");
+  const id = JSON.stringify([key.apiKey, key.projectId ?? "", key.organizationId ?? ""]);
   let latest = latestByKey.get(id);
   if (!latest) {
     latest = { model: DECLARED_DEFAULT_OPENAI_MODEL, readAt: null, reading: null };
