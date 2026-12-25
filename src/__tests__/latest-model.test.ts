@@ -148,8 +148,11 @@ beforeEach(async () => {
     if (new URL(String(input)).pathname === "/v1/models") {
       const list = listed;
       listReads.push(new Headers(init?.headers).get("authorization"));
-      await listGate;
-      if (list === "unreadable") return json({ error: { message: "no list" } }, 403);
+      await new Promise<void>((resolve, reject) => {
+        void listGate.then(resolve);
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+      });
+      if (list === "unreadable") return json({ error: { message: "made-up-key has no list" } }, 503);
       return json({ data: list.map((id) => ({ id })) });
     }
     requests.push(JSON.parse(String(init?.body)));
@@ -256,6 +259,28 @@ describe("the default model of a connection without a chosen model", () => {
     listed = [...LISTED, "gpt-9.1-astra"];
     vi.advanceTimersByTime(DAY_MS);
     expect(await defaultModel()).toBe("gpt-9.1-astra");
+  });
+
+  it("does not wait for the list longer than five seconds", async () => {
+    const limit = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(limit.signal);
+    listGate = new Promise(() => {});
+    const model = defaultModel();
+    await vi.waitFor(() => expect(listReads).toHaveLength(1));
+    limit.abort(new DOMException("too late", "TimeoutError"));
+    expect(await model).toBe(DECLARED_DEFAULT_OPENAI_MODEL);
+    expect(timeout.mock.calls).toEqual([[5_000]]);
+  });
+
+  it("leaves the key out of the log line about a failed read", async () => {
+    listed = "unreadable";
+    await defaultModel();
+    row = { apiKey: "made-up-key\nsecond line" };
+    await defaultModel();
+    const lines = vi.mocked(console.warn).mock.calls.map((line) => line.join(" "));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain("HTTP 503");
+    expect(lines.join()).not.toContain("made-up-key");
   });
 
   it("belongs to the key and its project: another one reads its own list", async () => {

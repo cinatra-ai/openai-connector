@@ -19,6 +19,14 @@ type Latest = {
 
 const latestByKey = new Map<string, Latest>();
 
+/** What the log says about a failed read: the HTTP status or the kind of error. Never
+ *  its message, which can quote the key. */
+function failureClass(error: unknown): string {
+  const status = (error as { status?: unknown } | null)?.status;
+  if (typeof status === "number") return `HTTP ${status}`;
+  return error instanceof Error ? error.name : "unknown error";
+}
+
 async function readNewestListed(
   listModels: (signal: AbortSignal) => Promise<string[]>,
 ): Promise<string | null> {
@@ -33,7 +41,7 @@ async function readNewestListed(
   } catch (error) {
     console.warn(
       "[openai-connector] OpenAI's model list could not be read; the last known latest model stays:",
-      error instanceof Error ? error.message : String(error),
+      failureClass(error),
     );
     return null;
   }

@@ -422,7 +422,9 @@ export async function listAvailableOpenAIModels(input: {
   const payload = parseJsonResponseBody<OpenAIModelListResponse>(rawBody) ?? {};
 
   if (!response.ok) {
-    throw new Error(payload.error?.message ?? "Unable to load available OpenAI models.");
+    throw Object.assign(new Error(payload.error?.message ?? "Unable to load available OpenAI models."), {
+      status: response.status,
+    });
   }
 
   return (payload.data ?? [])
