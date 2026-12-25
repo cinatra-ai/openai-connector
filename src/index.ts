@@ -4,6 +4,8 @@ import { resolveLoggingEnabled } from "./logging-policy";
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
 import { getOpenAIDeps } from "./deps";
 import type { OpenAIServiceTier } from "./openai-connection-types";
+import { latestOpenAIModel } from "./latest-model";
+import { effortFor, outputLimitFor, serviceTierFor } from "./model-rules";
 
 // Re-exported from the cycle-safe leaf (./log-capture-channel) — defining the
 // `const` in the barrel caused an ESM Temporal Dead Zone ReferenceError
@@ -35,10 +37,10 @@ export function getDefaultOpenAIServiceTier(): OpenAIServiceTier {
  */
 export function filterVisibleOpenAIModels(models: string[]): string[] {
   return models.filter((m) => {
-    const match = m.match(/^gpt-(\d+)\.(\d+)/);
+    const match = m.match(/^gpt-(\d+)(?:\.(\d+))?(?:-|$)/);
     if (!match) return false;
     const major = parseInt(match[1], 10);
-    const minor = parseInt(match[2], 10);
+    const minor = parseInt(match[2] ?? "0", 10);
     return major > 5 || (major === 5 && minor >= 4);
   });
 }
@@ -209,7 +211,9 @@ export async function getConfiguredOpenAIConnection(connection?: OpenAIConnectio
         ? storedConnection.apiKey.trim()
         : null;
   const resolvedConnection: OpenAIConnectionConfig = {
-    defaultModel: connection?.defaultModel ?? storedConnection?.defaultModel ?? "gpt-5.5",
+    // Only a model a person chose. An empty one means the latest model, which
+    // `resolveOpenAIDefaultModel` finds when a call needs it.
+    defaultModel: connection?.defaultModel || storedConnection?.defaultModel || undefined,
     apiKey: nangoApiKey ?? directApiKey ?? undefined,
     projectId: connection?.projectId ?? storedConnection?.projectId,
     organizationId: connection?.organizationId ?? storedConnection?.organizationId,
@@ -229,6 +233,15 @@ export async function getConfiguredOpenAIConnection(connection?: OpenAIConnectio
   };
 
   return resolvedConnection.apiKey ? resolvedConnection : null;
+}
+
+/** The model of a call that names none: the one a person chose, else the latest. */
+export async function resolveOpenAIDefaultModel(connection: OpenAIConnectionConfig): Promise<string> {
+  if (connection.defaultModel) return connection.defaultModel;
+  const { apiKey = "", projectId, organizationId } = connection;
+  return latestOpenAIModel({ apiKey, projectId, organizationId }, (signal) =>
+    listAvailableOpenAIModels({ apiKey, projectId, organizationId, signal }),
+  );
 }
 
 // Accepts both the `{ apiKey: string }` object shape and the raw-string
@@ -357,6 +370,7 @@ export async function listAvailableOpenAIModels(input: {
   apiKey?: string;
   projectId?: string;
   organizationId?: string;
+  signal?: AbortSignal;
 }) {
   const resolvedConnection = input.apiKey
     ? ({
@@ -396,6 +410,7 @@ export async function listAvailableOpenAIModels(input: {
       projectId: resolvedConnection.projectId,
     }),
     cache: "no-store",
+    signal: input.signal,
   });
 
   const rawBody = await response.text();
@@ -506,11 +521,12 @@ export async function callOpenAIResponsesDetailed(input: {
     return null;
   }
 
-  const model = resolvedConnection.defaultModel ?? "gpt-5.5";
+  const model = await resolveOpenAIDefaultModel(resolvedConnection);
+  const effort = effortFor(model, input.reasoningEffort);
   const requestBody: OpenAIResponsesRequestBody = {
     model,
-    service_tier: resolvedConnection?.serviceTier ?? getDefaultOpenAIServiceTier(),
-    reasoning: input.reasoningEffort ? { effort: input.reasoningEffort } : undefined,
+    service_tier: serviceTierFor(model, resolvedConnection?.serviceTier ?? getDefaultOpenAIServiceTier()),
+    reasoning: effort ? { effort } : undefined,
     input: [
       {
         role: "system",
@@ -522,7 +538,7 @@ export async function callOpenAIResponsesDetailed(input: {
       },
     ],
     text: input.outputSchema ? { format: { type: "json_schema", name: "cinatra_response", schema: input.outputSchema } } : undefined,
-    max_output_tokens: input.maxOutputTokens ?? 900,
+    max_output_tokens: input.maxOutputTokens ? outputLimitFor(model, input.maxOutputTokens) : undefined,
   };
 
   return executeOpenAIResponsesRequest({
@@ -591,7 +607,9 @@ export async function executeOpenAIResponsesRequest(input: {
           continue;
         }
 
-        throw new Error(message);
+        // The status tells the host what the message alone does not, for example
+        // that the model is no longer offered (404).
+        throw Object.assign(new Error(message), { status: response.status });
       }
 
       return {

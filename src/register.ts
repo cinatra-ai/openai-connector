@@ -35,6 +35,7 @@ import {
   isOpenAIConnectionReady,
   getConfiguredOpenAIConnection,
   listAvailableOpenAIModels,
+  resolveOpenAIDefaultModel,
   filterVisibleOpenAIModels,
   filterSelectableOpenAIModels,
   OPENAI_SERVICE_TIER_OPTIONS,
@@ -264,7 +265,9 @@ export function register(ctx: ExtensionHostContext): void {
       providerId: "openai",
       createAdapter: async () => {
         const connection = await getConfiguredOpenAIConnection();
-        return connection ? createOpenAIProviderAdapter(connection) : null;
+        if (!connection) return null;
+        const defaultModel = await resolveOpenAIDefaultModel(connection);
+        return createOpenAIProviderAdapter({ ...connection, defaultModel });
       },
     } satisfies LlmProviderAdapterSurface,
   });

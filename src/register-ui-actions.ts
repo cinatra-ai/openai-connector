@@ -37,8 +37,10 @@ import {
   getDefaultOpenAIServiceTier,
   isOpenAIConnectionReady,
   listAvailableOpenAIModels,
+  resolveOpenAIDefaultModel,
 } from "./index";
 import { getOpenAIDeps } from "./deps";
+import { LATEST_MODEL_OPTION } from "./model-rules";
 import type { OpenAIManageGuard } from "./actions-core";
 import {
   OPENAI_PARTIAL_SAVE_BANNER,
@@ -128,7 +130,6 @@ function errorMessageFromLocation(location: string): string | null {
  *  un-prepopulated render, so it is treated as "keep persisted". */
 const DECLARED_DEFAULTS = {
   serviceTier: "default",
-  defaultModel: "gpt-5.5",
 } as const;
 
 /** Read a string field from a JSON input object (fail-soft). */
@@ -144,8 +145,9 @@ function str(input: unknown, key: string): string | undefined {
  * Build a FormData for the `actions-core` connection writer from JSON, applying
  * the no-loss merge against the PERSISTED connection. The apiKey is forwarded
  * ONLY when non-empty (write-only secret — empty keeps the saved key).
- * projectId/organizationId: empty keeps persisted. serviceTier/defaultModel: a
- * submitted DECLARED DEFAULT while persisted differs keeps persisted.
+ * projectId/organizationId: empty keeps persisted. serviceTier: a submitted
+ * DECLARED DEFAULT while persisted differs keeps persisted. defaultModel: "Latest"
+ * is a choice like every model, so what is submitted applies.
  */
 function connectionFormData(input: unknown, persisted: OpenAIConnectionSnapshot): FormData {
   const fd = new FormData();
@@ -168,14 +170,10 @@ function connectionFormData(input: unknown, persisted: OpenAIConnectionSnapshot)
       : submittedTier;
   if (tier !== undefined) fd.set("serviceTier", tier);
 
-  // defaultModel: keep persisted when the submission is the declared default and
-  // persisted differs.
-  const submittedModel = str(input, "defaultModel");
-  const model =
-    submittedModel === undefined || (submittedModel === DECLARED_DEFAULTS.defaultModel && persisted.defaultModel && persisted.defaultModel !== submittedModel)
-      ? persisted.defaultModel
-      : submittedModel;
-  if (model !== undefined && model !== "") fd.set("defaultModel", model);
+  // defaultModel: the form shows the saved choice (`currentConfig`), so the
+  // submitted value is what the person saw. Absent keeps persisted.
+  const model = str(input, "defaultModel") || persisted.defaultModel;
+  if (model) fd.set("defaultModel", model);
 
   return fd;
 }
@@ -246,7 +244,14 @@ export function registerOpenAIUiActions(
     handler: async (): Promise<{ options: Array<{ value: string; label: string }> }> => {
       await requireManage();
       const models = filterSelectableOpenAIModels(await listAvailableOpenAIModels({}));
-      return { options: models.map((m) => ({ value: m, label: m })) };
+      const connection = await getConfiguredOpenAIConnection();
+      const latest = await resolveOpenAIDefaultModel({ ...connection, defaultModel: undefined });
+      return {
+        options: [
+          { value: LATEST_MODEL_OPTION, label: `Latest (${latest})` },
+          ...models.map((m) => ({ value: m, label: m })),
+        ],
+      };
     },
   });
 
@@ -289,7 +294,7 @@ export function registerOpenAIUiActions(
       if (connection?.projectId) out.projectId = connection.projectId;
       if (connection?.organizationId) out.organizationId = connection.organizationId;
       out.serviceTier = connection?.serviceTier ?? getDefaultOpenAIServiceTier();
-      if (connection?.defaultModel) out.defaultModel = connection.defaultModel;
+      out.defaultModel = connection?.defaultModel || LATEST_MODEL_OPTION;
       return out;
     },
   });

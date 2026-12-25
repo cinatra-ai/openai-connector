@@ -38,6 +38,7 @@ vi.mock("../index", () => ({
   getConfiguredOpenAIConnection: getConfiguredOpenAIConnectionMock,
   isOpenAIConnectionReady: isOpenAIConnectionReadyMock,
   getDefaultOpenAIServiceTier: getDefaultOpenAIServiceTierMock,
+  resolveOpenAIDefaultModel: vi.fn(async (c: { defaultModel?: string }) => c.defaultModel ?? "gpt-6.3-astra"),
 }));
 
 const { readOpenAIConnectionMock } = vi.hoisted(() => ({
@@ -125,6 +126,7 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
     expect(requireManage).toHaveBeenCalledTimes(1);
     // gpt-5.4-mini filtered out.
     expect(out.options).toEqual([
+      { value: "latest", label: "Latest (gpt-6.3-astra)" },
       { value: "gpt-5.5", label: "gpt-5.5" },
       { value: "gpt-5.6", label: "gpt-5.6" },
     ]);
@@ -208,11 +210,10 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
       projectId: "", // blank → keep persisted
       organizationId: "",
       serviceTier: "default", // declared default → keep persisted "flex"
-      defaultModel: "gpt-5.5", // declared default → keep persisted "gpt-5.6"
     });
     const fd = saveConnection.mock.calls[0][0] as FormData;
     expect(fd.get("serviceTier")).toBe("flex"); // NOT reset to default
-    expect(fd.get("defaultModel")).toBe("gpt-5.6"); // NOT reset to gpt-5.5
+    expect(fd.get("defaultModel")).toBe("gpt-5.6"); // absent → keep persisted
     expect(fd.get("projectId")).toBe("proj_1"); // blank kept persisted
   });
 
@@ -224,6 +225,19 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
     expect(fd.get("serviceTier")).toBe("priority");
     expect(fd.get("defaultModel")).toBe("gpt-5.5-custom");
     expect(fd.get("projectId")).toBe("proj_new");
+  });
+
+  it("saveConnection: \"Latest\" is a choice like every model, so it replaces a saved one", async () => {
+    const saveConnection = vi.fn(async (_fd: FormData) => { throw nextRedirect("/configuration/llm"); });
+    const { get } = makeHarness({ saveConnection });
+    await get("saveConnection").handler({ defaultModel: "latest" });
+    expect((saveConnection.mock.calls[0][0] as FormData).get("defaultModel")).toBe("latest");
+  });
+
+  it("currentConfig shows \"Latest\" for a connection without a chosen model", async () => {
+    readOpenAIConnectionMock.mockReturnValueOnce({ defaultModel: "" } as never);
+    const { get } = makeHarness();
+    expect(await get("currentConfig").handler({})).toMatchObject({ defaultModel: "latest" });
   });
 
   it("saveConnection: an error redirect (?error=) becomes {banner:'error'} with the decoded message", async () => {

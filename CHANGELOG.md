@@ -6,6 +6,13 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
+- Changed: a connection without a chosen model uses the newest Astra model in OpenAI's own model list (`gpt-<version>-astra`; no preview or dated variant), and the select on the setup page offers it as "Latest". Each process reads the list with its first call and then once a day, and stores nothing. When the list cannot be read or holds no such model, the last answer of the process stays, and without one the declared default, now `gpt-6.3-astra`. A saved model stays a choice.
+- Changed: a call is sent with the effort its caller names, else `medium`. A model that does not take that effort gets none.
+- Changed: a caller's output limit means the answer. A model that thinks gets 25,000 tokens more for the thinking, up to its own maximum of 128,000. A call whose caller names no limit is sent without one.
+- Changed: an answer that was cut off is reported: `status` and `incompleteReason` carry what OpenAI says, a stream ends with an error, and no tool call of such an answer runs.
+- Changed: the attachment statement covers every GPT model.
+- Fixed: a connection set to the flex tier runs GPT-6.2 and newer models on the standard tier, because OpenAI does not offer flex for them.
+- Fixed: an error of a responses call carries the HTTP status.
 - Added: the connector states through `readPricing` that asynchronous batch work of each model it offers costs half the synchronous rate. It states no text price: a host keeps taking that from a price a person entered or from its price list. A host that does not read the statement keeps its own batch rate.
 - Security: requests to OpenAI (the model list and the responses calls) no longer carry the `X-Cinatra-MCP-*` headers of the instance's own MCP client, which held its client id and client secret. OpenAI never needed them. The connector no longer resolves the host service that builds them. A client secret stored on an instance while an earlier version was in use counts as known to the provider.
 - Added: the provider adapter states `attachmentInput`, the files a chat or agent attachment may hand to OpenAI as a provider file: for models whose id starts with `gpt-5` or `gpt-4o`, PDF, plain text, Markdown, CSV, JSON and image files up to 32 MB, with the label `openai_input_file` and a six-hour reuse of an uploaded file. It equals the rule the host applies today, so behaviour does not change; a host below SDK ABI 2.11.0 does not read it and keeps its own rule.

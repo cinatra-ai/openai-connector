@@ -14,6 +14,7 @@
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getOpenAIDeps } from "./deps";
+import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
   OPENAI_PARTIAL_SAVE_NOTICE_CODE,
   sanitizeConnectionServiceFailure,
@@ -86,6 +87,10 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const existing = getOpenAIDeps().readOpenAIConnection();
     const defaultServiceTier = getDefaultOpenAIServiceTier();
     const apiKey = parsed.apiKey?.trim();
+    const chosenModel =
+      parsed.defaultModel === LATEST_MODEL_OPTION
+        ? undefined
+        : parsed.defaultModel || existing?.defaultModel;
 
     // Validate the credential against the real OpenAI API BEFORE persisting
     // anything. `listAvailableOpenAIModels` validates the raw key directly (no
@@ -208,7 +213,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
       projectId: parsed.projectId || undefined,
       organizationId: parsed.organizationId || undefined,
       serviceTier: parsed.serviceTier || defaultServiceTier,
-      defaultModel: parsed.defaultModel || existing?.defaultModel,
+      defaultModel: chosenModel,
     });
 
     if (!configuredConnection?.apiKey) {
@@ -220,12 +225,10 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
       projectId: parsed.projectId || undefined,
       organizationId: parsed.organizationId || undefined,
       serviceTier: parsed.serviceTier || defaultServiceTier,
-      defaultModel:
-        parsed.defaultModel && availableModels.includes(parsed.defaultModel)
-          ? parsed.defaultModel
-          : availableModels.includes("gpt-5.5")
-            ? "gpt-5.5"
-          : (availableModels[0] ?? "gpt-5.5"),
+      // Empty means the latest model: the host store takes a missing value as "keep
+      // the saved one", so only an empty one can end a choice. A choice this key
+      // does not list cannot serve a call and ends as well.
+      defaultModel: chosenModel && availableModels.includes(chosenModel) ? chosenModel : "",
       availableModels,
       promptCachingEnabled: parsed.promptCachingEnabled !== undefined
         ? parsed.promptCachingEnabled === "on" || parsed.promptCachingEnabled === "true"
