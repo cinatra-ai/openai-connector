@@ -51,9 +51,12 @@ const createNotification = vi.fn(
 );
 const clearConnectionRecords = vi.fn(async (_connectorKey: string) => {});
 
+let stored: { apiKey?: string; projectId?: string };
+
 function installDeps() {
+  stored = {};
   const deps = {
-    readOpenAIConnection: vi.fn(() => ({ apiKey: undefined })),
+    readOpenAIConnection: () => stored,
     updateOpenAIConnection,
     createNotification,
     nango: {
@@ -228,6 +231,16 @@ describe("saveConnection — validate-before-persist ordering", () => {
     expect(updateOpenAIConnection).toHaveBeenCalledTimes(1);
   });
 
+  it("a new key that the connection service has taken is saved whole, also when another person saved meanwhile", async () => {
+    idx.syncOpenAIConnectionToNango.mockImplementationOnce(async () => {
+      stored = { apiKey: "sk-other", projectId: "proj_2" };
+    });
+    await expect(actions.saveConnection(formData({ apiKey: "sk-x", projectId: "proj_1" }))).rejects.toMatchObject({
+      redirectUrl: "/configuration/llm",
+    });
+    expect(updateOpenAIConnection).toHaveBeenCalledWith(expect.objectContaining({ apiKey: "sk-x", projectId: "proj_1" }));
+  });
+
   it("on success, validation runs first, the Nango pointer is committed BEFORE the DB update", async () => {
     idx.listAvailableOpenAIModels.mockResolvedValueOnce(["gpt-5.5"]);
     idx.syncOpenAIConnectionToNango.mockResolvedValueOnce(undefined);
@@ -237,6 +250,11 @@ describe("saveConnection — validate-before-persist ordering", () => {
     expect(idx.listAvailableOpenAIModels).toHaveBeenCalledTimes(1);
     expect(idx.syncOpenAIConnectionToNango).toHaveBeenCalledTimes(1);
     expect(updateOpenAIConnection).toHaveBeenCalledTimes(1);
+    // The saved key is not asked for before the new one is stored: the service that keeps
+    // it can be out of reach.
+    expect(idx.getConfiguredOpenAIConnection.mock.invocationCallOrder[0]).toBeGreaterThan(
+      idx.syncOpenAIConnectionToNango.mock.invocationCallOrder[0],
+    );
     // validate -> sync -> DB update
     expect(idx.listAvailableOpenAIModels.mock.invocationCallOrder[0]).toBeLessThan(
       idx.syncOpenAIConnectionToNango.mock.invocationCallOrder[0],

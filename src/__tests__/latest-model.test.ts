@@ -33,9 +33,11 @@ const LISTED = [
 type Row = {
   apiKey?: string;
   projectId?: string;
+  organizationId?: string;
   defaultModel?: string;
   serviceTier?: "default" | "flex" | "priority";
   loggingEnabled?: boolean;
+  lastValidatedAt?: string;
 };
 
 let row: Row;
@@ -104,7 +106,7 @@ async function startProcess() {
       // Like the host's store: a missing value keeps the saved one.
       update: async (input: Row) => {
         const given = Object.entries(input).filter(([, value]) => value !== undefined);
-        row = { ...row, ...Object.fromEntries(given) };
+        row = { ...row, ...Object.fromEntries(given), lastValidatedAt: "now" };
       },
       clear: async () => {
         row = { defaultModel: row.defaultModel };
@@ -355,12 +357,22 @@ describe("the default model of a connection without a chosen model", () => {
     open();
     expect(await model).toBe("gpt-6.3-astra");
     expect(await list).toEqual(LISTED);
-    expect((await options).options).toHaveLength(LISTED.length);
+    expect((await options).options).toHaveLength(LISTED.length + 1);
     expect(listReads).toHaveLength(1);
     // The next read is a new one, and it counts for the calls too.
     expect(await (await createAdapter())!.listModels!()).toContain("gpt-9.1-astra");
     expect(await defaultModel()).toBe("gpt-9.1-astra");
     expect(listReads).toHaveLength(2);
+  });
+
+  it("is found by the read of the select too, which is the only one", async () => {
+    await startProcess();
+    expect(((await uiAction("listModels")) as { options: unknown[] }).options[0]).toEqual({
+      value: "latest",
+      label: "Latest (gpt-6.3-astra)",
+    });
+    await defaultModel();
+    expect(listReads).toHaveLength(1);
   });
 
   it("is not read again that day after somebody else's failed read", async () => {
@@ -425,19 +437,183 @@ describe("a chosen model", () => {
     expect(listReads).toEqual([]);
   });
 
-  it("is what the setup page saves, as before", async () => {
-    expect(await uiAction("saveConnection", { defaultModel: "gpt-6.2-sol" })).toEqual({ banner: "saved" });
-    expect(await defaultModel()).toBe("gpt-6.2-sol");
+  it("ends when a person saves \"Latest\", which the select offers with its model", async () => {
+    row = { apiKey: "made-up-key", defaultModel: "gpt-5.5" };
+    expect(await uiAction("currentConfig")).toMatchObject({ defaultModel: "gpt-5.5" });
+    const { options } = (await uiAction("listModels")) as { options: Array<{ value: string; label: string }> };
+    expect(options[1]).toEqual({ value: "latest", label: "Latest (gpt-6.3-astra)" });
+    expect(await uiAction("saveConnection", { defaultModel: "latest" })).toEqual({ banner: "saved" });
+    expect(row.defaultModel).toBe("");
+    expect(await uiAction("currentConfig")).toMatchObject({ defaultModel: "latest" });
+    expect(await defaultModel()).toBe("gpt-6.3-astra");
+  });
+
+  it("is what a person selects, and a later save of another field keeps it", async () => {
+    await uiAction("saveConnection", { defaultModel: "gpt-5.5" });
+    expect(row.defaultModel).toBe("gpt-5.5");
+    await uiAction("saveConnection", { projectId: "proj_1" });
+    expect(row).toMatchObject({ defaultModel: "gpt-5.5", projectId: "proj_1" });
+  });
+
+  it("is not made by a first save that names none", async () => {
+    row = {};
+    // The form loads the options of the select again when the shown model changes.
+    expect(await uiAction("currentConfig")).not.toHaveProperty("defaultModel");
+    await uiAction("saveConnection", { apiKey: "made-up-key" });
+    expect(row).toMatchObject({ apiKey: "made-up-key", defaultModel: "" });
+    expect(await uiAction("currentConfig")).toMatchObject({ defaultModel: "latest" });
+    expect(await defaultModel()).toBe("gpt-6.3-astra");
+  });
+
+  it("comes first in the select, so a form that could not load the saved values keeps it", async () => {
+    row = { apiKey: "made-up-key", defaultModel: "gpt-5.4-mini" };
+    listed = [...LISTED, "gpt-5.4-mini"];
+    const { options } = (await uiAction("listModels")) as { options: Array<{ value: string }> };
+    expect(options.map(({ value }) => value)).toEqual(["gpt-5.4-mini", "latest", ...LISTED]);
+    // The form takes the declared default before the first option.
+    const manifest = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+    const field = manifest.cinatra.configSchema.fields.find((f: { key?: string }) => f.key === "defaultModel");
+    expect(field).toMatchObject({ optionsAction: "listModels" });
+    expect(field).not.toHaveProperty("defaultValue");
+    expect(await uiAction("saveConnection", { projectId: "proj_1", defaultModel: options[0].value })).toEqual({ banner: "saved" });
+    expect(row).toMatchObject({ defaultModel: "gpt-5.4-mini", projectId: "proj_1" });
   });
 
   it.each([
-    ["a refusal", "unreadable" as const],
-    ["only a blank id", () => json({ data: [{ id: " " }] })],
-  ])("stays, and nothing is saved, when OpenAI answers the setup page with %s", async (_case, list) => {
-    row = { apiKey: "made-up-key", defaultModel: "gpt-6.2-sol" };
+    ["no JSON", () => new Response('{"data": [{"id"')],
+    ["no list", () => json({ object: "list" })],
+    ["a list without a model", () => json({ data: [] })],
+    ["entries without an id", () => json({ data: [{ id: "gpt-6.3-astra" }, {}] })],
+    ["a refusal", () => json({ error: { message: "no" } }, 401)],
+  ])("stays, and nothing is saved, when OpenAI answers with %s", async (_case, list) => {
+    row = { apiKey: "made-up-key", defaultModel: "gpt-5.5" };
     listed = list;
     expect(await uiAction("saveConnection", { projectId: "proj_1" })).toMatchObject({ banner: "error" });
-    expect(row).toEqual({ apiKey: "made-up-key", defaultModel: "gpt-6.2-sol" });
+    expect(row).toEqual({ apiKey: "made-up-key", defaultModel: "gpt-5.5" });
+    await expect(uiAction("listModels")).rejects.toThrow();
+  });
+
+  it("that is new and that the key does not list is refused, and nothing is saved", async () => {
+    row = { apiKey: "made-up-key", defaultModel: "gpt-5.5" };
+    expect(await uiAction("saveConnection", { apiKey: "other-made-up-key", defaultModel: "gpt-9-sol" })).toMatchObject({
+      banner: "error",
+      message: expect.stringContaining('does not list the model "gpt-9-sol"'),
+    });
+    expect(row).toEqual({ apiKey: "made-up-key", defaultModel: "gpt-5.5" });
+  });
+
+  it("stays when a new key does not list it, until a person chooses another one", async () => {
+    row = { apiKey: "made-up-key", defaultModel: "gpt-5.5" };
+    listed = ["gpt-6.3-astra"];
+    expect(await uiAction("saveConnection", { apiKey: "other-made-up-key", defaultModel: "gpt-5.5" })).toEqual({ banner: "saved" });
+    expect(row).toMatchObject({ apiKey: "other-made-up-key", defaultModel: "gpt-5.5" });
+  });
+
+  it.each([
+    ["names no model", {}, "gpt-5.5"],
+    ["names the former one", { defaultModel: "gpt-5.5" }, "gpt-5.5"],
+    ["still shows Latest", { defaultModel: "latest" }, ""],
+  ])("stays when another person made it while a save ran that %s", async (_case, fields, before) => {
+    row = { apiKey: "made-up-key", defaultModel: before };
+    const { opened, open } = gate();
+    listGate = opened;
+    const saved = uiAction("saveConnection", { projectId: "proj_1", ...fields });
+    await vi.waitFor(() => expect(listReads).toHaveLength(1));
+    row = { ...row, defaultModel: "gpt-6.2-sol" };
+    open();
+    expect(await saved).toEqual({ banner: "saved" });
+    expect(row).toMatchObject({ projectId: "proj_1", defaultModel: "gpt-6.2-sol" });
+  });
+});
+
+describe("a save without a new key, when the connection service holds another one than the stored row", () => {
+  beforeEach(() => {
+    row = { apiKey: "former-made-up-key", defaultModel: "" };
+    serviceKey = "made-up-service-key";
+  });
+
+  it("reads the list with the key of the calls, as the select does", async () => {
+    const { options } = (await uiAction("listModels")) as { options: Array<{ value: string }> };
+    expect(options.map(({ value }) => value)).toContain("gpt-6.2-sol");
+    expect(await uiAction("saveConnection", { defaultModel: "gpt-6.2-sol" })).toEqual({ banner: "saved" });
+    expect(new Set(listReads)).toEqual(new Set(["Bearer made-up-service-key"]));
+    // The stored key is not replaced by the other one, and not lost.
+    expect(row).toMatchObject({ apiKey: "former-made-up-key", defaultModel: "gpt-6.2-sol" });
+  });
+
+  it("is told that the saved key cannot be read, and nothing is saved", async () => {
+    const deps = (await import("../index")).getOpenAIDeps();
+    vi.spyOn(deps.nango, "getCredentials").mockRejectedValue(new Error("no such key: made-up-key"));
+    expect(await uiAction("saveConnection", { defaultModel: "gpt-6.2-sol" })).toMatchObject({
+      message: "Unable to validate the OpenAI API connection.",
+    });
+    expect(row.defaultModel).toBe("");
+  });
+});
+
+describe("a save while another person changes the connection", () => {
+  const during = async (fields: Row, change: Partial<Row>) => {
+    row = { apiKey: "made-up-key", projectId: "proj_1", defaultModel: "" };
+    const { opened, open } = gate();
+    listGate = opened;
+    const saved = uiAction("saveConnection", fields);
+    await vi.waitFor(() => expect(listReads).toHaveLength(1));
+    row = { ...row, ...change };
+    const changed = { ...row };
+    open();
+    return { result: await saved, changed };
+  };
+
+  it.each([
+    ["the key", { apiKey: "other-made-up-key" }],
+    ["the project", { projectId: "proj_2" }],
+    ["the organization", { organizationId: "org_2" }],
+  ])("is refused, and overwrites nothing, when %s changed", async (_case, change) => {
+    for (const fields of [{ defaultModel: "gpt-5.5" }, { apiKey: "third-made-up-key", defaultModel: "gpt-5.5" }]) {
+      listReads = [];
+      const { result, changed } = await during(fields, change);
+      expect(result).toMatchObject({ banner: "error", message: expect.stringContaining("changed meanwhile") });
+      expect(row).toEqual(changed);
+    }
+  });
+
+  it("is refused when the connection changes while the saved key is looked up", async () => {
+    row = { apiKey: "made-up-key", projectId: "proj_1", defaultModel: "" };
+    const deps = (await import("../index")).getOpenAIDeps();
+    vi.spyOn(deps.nango, "isConfigured").mockImplementation(() => {
+      if (listReads.length > 0) row = { ...row, projectId: "proj_2" };
+      return false;
+    });
+    expect(await uiAction("saveConnection", { defaultModel: "gpt-5.5" })).toMatchObject({ banner: "error" });
+    expect(row).toEqual({ apiKey: "made-up-key", projectId: "proj_2", defaultModel: "" });
+  });
+
+  it("is refused when the connection service gets another key, which the stored row does not show", async () => {
+    row = { apiKey: "former-made-up-key", projectId: "proj_1", defaultModel: "" };
+    serviceKey = "made-up-service-key";
+    const { opened, open } = gate();
+    listGate = opened;
+    const saved = uiAction("saveConnection", { defaultModel: "gpt-5.5" });
+    await vi.waitFor(() => expect(listReads).toHaveLength(1));
+    serviceKey = "other-made-up-key";
+    open();
+    expect(await saved).toMatchObject({ banner: "error", message: expect.stringContaining("Reload the page and save again.") });
+    expect(row).toEqual({ apiKey: "former-made-up-key", projectId: "proj_1", defaultModel: "" });
+  });
+
+  it("passes when the other person made the same connection", async () => {
+    const same = { apiKey: "other-made-up-key", projectId: "proj_2" };
+    const { result } = await during({ ...same, defaultModel: "gpt-5.5" }, same);
+    expect(result).toEqual({ banner: "saved" });
+    expect(row).toMatchObject({ ...same, defaultModel: "gpt-5.5" });
+  });
+
+  it("reads the list for the project and the organization it keeps", async () => {
+    row = { apiKey: "made-up-key", projectId: "proj_1", organizationId: "org_1", defaultModel: "" };
+    await uiAction("saveConnection", {});
+    // The same connection, so the default of its calls needs no read of its own.
+    await defaultModel();
+    expect(listReads).toHaveLength(1);
   });
 });
 
@@ -553,6 +729,28 @@ describe("an answer that was cut off", () => {
     ).toMatchObject(expected);
   });
 
+  it("is an answer that failed, or whose stream ended without saying so, as well", async () => {
+    const error = { code: "server_error", message: "made-up" };
+    const item = message("half");
+    const failed = response([item], { status: "failed", error });
+    const adapter = (await createAdapter())!;
+    answer = () => json(failed);
+    expect(await adapter.generate({ system: "s", prompt: "u" })).toMatchObject({
+      status: "failed",
+      incompleteReason: "server_error",
+    });
+    for (const [last, reason] of [
+      [{ type: "response.failed", response: failed }, "server_error"],
+      [{ type: "response.in_progress", response: response([], { status: "in_progress" }) }, "in_progress"],
+    ] as const) {
+      answer = () => stream(last, item);
+      const heard = listeners();
+      await adapter.stream({ system: "s", messages: [], ...heard });
+      expect(heard.onTextDelta.mock.calls).toEqual([["half"]]);
+      expect(heard.onError.mock.calls.map(([told]) => told.message)).toEqual([expect.stringContaining(`(${reason})`)]);
+    }
+  });
+
   it("runs no tool in a plain call", async () => {
     answer = () => json(response([toolCall('{"a":')], CUT_OFF));
     const adapter = (await createAdapter())!;
@@ -594,6 +792,40 @@ describe("an answer that was cut off", () => {
 });
 
 describe("an error of OpenAI", () => {
+  const sentence = "OpenAI refused to list its models (HTTP 401). Check the API key, the project and the organization.";
+
+  it("is shown on the setup page and in the address with a sentence of our own", async () => {
+    listed = () => json({ error: { message: "Incorrect API key provided: made-up-key" } }, 401);
+    const shown = { banner: "error", error: sentence, message: sentence };
+    expect(await uiAction("saveConnection", {})).toEqual(shown);
+    expect(await uiAction("saveConnection", { apiKey: "made-up-key" })).toEqual(shown);
+    await expect(uiAction("listModels")).rejects.toThrow(sentence);
+    const { makeOpenAIConnectionActions } = await import("../actions-core");
+    const redirected = await makeOpenAIConnectionActions(async () => {})
+      .saveConnection(new FormData())
+      .catch((error) => error.digest as string);
+    expect(redirected).toContain(encodeURIComponent(sentence));
+    expect(redirected).not.toContain("made-up-key");
+  });
+
+  it("about a key that cannot be sent, or that cannot be read, does not show the key", async () => {
+    row = { apiKey: "made-up-key\nsecond line", defaultModel: "" };
+    const unread = "OpenAI's model list could not be read. Try again later.";
+    expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: unread, message: unread });
+    await expect(uiAction("listModels")).rejects.toThrow(unread);
+    const deps = (await import("../index")).getOpenAIDeps();
+    vi.spyOn(deps.nango, "isConfigured").mockReturnValue(true);
+    vi.spyOn(deps.nango, "getCredentials").mockRejectedValue(new Error("no such key: made-up-key"));
+    for (const action of ["listModels", "connectionStatus"]) {
+      await expect(uiAction(action)).rejects.toThrow(/^The saved OpenAI key could not be read\.$/);
+    }
+    row = {};
+    const unchecked = "Unable to validate the OpenAI API connection.";
+    expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: unchecked, message: unchecked });
+    row = { apiKey: "made-up-key", defaultModel: "" };
+    expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: unchecked, message: unchecked });
+  });
+
   /** Every method of the adapter that asks OpenAI for something, and how a caller hears its error. */
   type Exit = (adapter: LlmProviderAdapter) => Promise<unknown>;
   const thrown = (call: (adapter: LlmProviderAdapter) => Promise<unknown>): Exit => (adapter) =>
@@ -738,6 +970,9 @@ it("withoutKey cleans an error in place, its stack and its cause included, and c
   expect(withoutKey(body, "made-up-key")).toEqual({ a: ["[API key]", 1, null] });
   expect(body.a[0]).toBe("made-up-key");
   expect(withoutKey("text", undefined)).toBe("text");
+  // A stored key with blanks around it, quoted with and without them.
+  expect(withoutKey("made-up-key, made-up-key  .", "made-up-key  ")).toBe("[API key], [API key]  .");
+  expect(withoutKey("a b", " ")).toBe("a b");
   // The runtime's own error of an aborted call has a read-only message.
   const aborted = new AbortController();
   aborted.abort();

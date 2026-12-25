@@ -168,7 +168,6 @@
           "key": "defaultModel",
           "label": "Default model",
           "optionsAction": "listModels",
-          "defaultValue": "gpt-5.5",
           "placeholder": "Save a working key first, then choose the default model.",
           "description": "Mini and nano models are excluded. Cinatra's web scraping and data extraction requires full-size models — smaller models skip direct page visits and fall back to keyword searches, producing incomplete results."
         },

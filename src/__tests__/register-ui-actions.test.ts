@@ -38,6 +38,7 @@ vi.mock("../index", () => ({
   getConfiguredOpenAIConnection: getConfiguredOpenAIConnectionMock,
   isOpenAIConnectionReady: isOpenAIConnectionReadyMock,
   getDefaultOpenAIServiceTier: getDefaultOpenAIServiceTierMock,
+  resolveOpenAIDefaultModel: vi.fn(async (c: { defaultModel?: string }) => c.defaultModel ?? "gpt-6.3-astra"),
 }));
 
 const { readOpenAIConnectionMock } = vi.hoisted(() => ({
@@ -125,8 +126,10 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
     expect(requireManage).toHaveBeenCalledTimes(1);
     // gpt-5.4-mini filtered out.
     expect(out.options).toEqual([
-      { value: "gpt-5.5", label: "gpt-5.5" },
+      // The saved choice first.
       { value: "gpt-5.6", label: "gpt-5.6" },
+      { value: "latest", label: "Latest (gpt-6.3-astra)" },
+      { value: "gpt-5.5", label: "gpt-5.5" },
     ]);
   });
 
@@ -200,7 +203,8 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
   it("NO-LOSS saveConnection: a DECLARED-DEFAULT submit (un-prepopulated form) re-submits the PERSISTED values", async () => {
     // Persisted (from the deps mock): serviceTier "flex", defaultModel "gpt-5.6",
     // projectId "proj_1". An un-prepopulated form submits declared defaults +
-    // blanks; the merge must re-submit the persisted values, not clobber them.
+    // blanks. The merge re-submits the persisted tier and leaves the blanks out, so the
+    // writer keeps what it finds saved.
     const saveConnection = vi.fn(async (_fd: FormData) => { throw nextRedirect("/configuration/llm"); });
     const { get } = makeHarness({ saveConnection });
     await get("saveConnection").handler({
@@ -208,12 +212,12 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
       projectId: "", // blank → keep persisted
       organizationId: "",
       serviceTier: "default", // declared default → keep persisted "flex"
-      defaultModel: "gpt-5.5", // declared default → keep persisted "gpt-5.6"
     });
     const fd = saveConnection.mock.calls[0][0] as FormData;
     expect(fd.get("serviceTier")).toBe("flex"); // NOT reset to default
-    expect(fd.get("defaultModel")).toBe("gpt-5.6"); // NOT reset to gpt-5.5
-    expect(fd.get("projectId")).toBe("proj_1"); // blank kept persisted
+    expect(fd.has("defaultModel")).toBe(false);
+    expect(fd.has("projectId")).toBe(false);
+    expect(fd.has("organizationId")).toBe(false);
   });
 
   it("NO-LOSS saveConnection: a value DIFFERING from the declared default IS the user's intent (applied)", async () => {
@@ -224,6 +228,19 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
     expect(fd.get("serviceTier")).toBe("priority");
     expect(fd.get("defaultModel")).toBe("gpt-5.5-custom");
     expect(fd.get("projectId")).toBe("proj_new");
+  });
+
+  it("saveConnection: \"Latest\" is a choice like every model, so it replaces a saved one", async () => {
+    const saveConnection = vi.fn(async (_fd: FormData) => { throw nextRedirect("/configuration/llm"); });
+    const { get } = makeHarness({ saveConnection });
+    await get("saveConnection").handler({ defaultModel: "latest" });
+    expect((saveConnection.mock.calls[0][0] as FormData).get("defaultModel")).toBe("latest");
+  });
+
+  it("currentConfig shows \"Latest\" for a connection without a chosen model", async () => {
+    readOpenAIConnectionMock.mockReturnValueOnce({ defaultModel: "" } as never);
+    const { get } = makeHarness();
+    expect(await get("currentConfig").handler({})).toMatchObject({ defaultModel: "latest" });
   });
 
   it("saveConnection: an error redirect (?error=) becomes {banner:'error'} with the decoded message", async () => {

@@ -113,18 +113,20 @@ const MAX_FUNCTION_TOOLS = 128;
  * The files a chat or agent attachment may hand to OpenAI as the provider's own
  * file reference, stated by the adapter so the host needs no rule of its own
  * (cinatra-ai/cinatra#5113). Plain data, checked by the host with
- * `validateLlmAttachmentInput`: every GPT model takes PDF, plain text, Markdown,
+ * `validateLlmAttachmentInput`: every model named here takes PDF, plain text, Markdown,
  * CSV and JSON files and every `image/...` type, up to 32 MB each. OpenAI asks
  * for a model with image input for PDF and names no model for the others
  * (https://developers.openai.com/api/docs/guides/file-inputs, read on
- * 2026-12-25). The host hands each such file back labelled
+ * 2026-12-25). GPT-4, GPT-4 Turbo, GPT-3.5 and gpt-oss are left out, because they
+ * or some of their variants take text only, so the host says that such a model
+ * cannot read the file. The host hands each such file back labelled
  * `openai_input_file`, the label this adapter selects resolved attachments by.
  * The host may reuse an uploaded file's reference for six hours.
  */
 export const OPENAI_ATTACHMENT_INPUT: LlmAttachmentInputSurface = {
   rules: [
     {
-      modelPrefixes: ["gpt-"],
+      modelPrefixes: ["gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "gpt-7", "gpt-8", "gpt-9"],
       mimeTypes: [
         "application/pdf",
         "text/plain",
@@ -531,15 +533,17 @@ function modelSettings(
   };
 }
 
-/** How the provider ended a response, and why when it ended it early. */
+/** How the provider ended a response, and why when it did not complete it: it cut the
+ *  answer off, it failed, or the stream ended before it said more. */
 function ending(response: unknown): { status: string; incompleteReason: string | null } {
-  const { status, incomplete_details: details } = (response ?? {}) as {
+  const { status = "completed", incomplete_details: details, error } = (response ?? {}) as {
     status?: string;
     incomplete_details?: { reason?: string } | null;
+    error?: { code?: string } | null;
   };
   return {
-    status: status ?? "completed",
-    incompleteReason: status === "incomplete" ? (details?.reason ?? "unknown") : null,
+    status,
+    incompleteReason: status === "completed" ? null : (details?.reason ?? error?.code ?? status),
   };
 }
 
@@ -910,10 +914,10 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           // the same legacy-stream fail-open behavior as the type default.
           let currentOutputItemPhase: unknown = null;
 
-          // The response of a `response.incomplete` event. The SDK's
-          // `finalResponse()` takes only `response.completed` over, so without
-          // this a cut-off answer looks like one still in progress.
-          let incompleteResponse: unknown = null;
+          // The response of a `response.incomplete` or `response.failed` event. The
+          // SDK's `finalResponse()` takes only `response.completed` over, so without
+          // this such an answer looks like one still in progress.
+          let unfinishedResponse: unknown = null;
 
           let streamIterationError: Error | null = null;
           try {
@@ -978,8 +982,9 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   break;
                 }
 
+                case "response.failed":
                 case "response.incomplete": {
-                  incompleteResponse = event.response;
+                  unfinishedResponse = event.response;
                   break;
                 }
 
@@ -1011,7 +1016,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           let classifyError: unknown = streamIterationError;
           try {
             finalResponse = await stream.finalResponse();
-            if (incompleteResponse) finalResponse = incompleteResponse;
+            if (unfinishedResponse) finalResponse = unfinishedResponse;
             stepError = null;
           } catch (finalErr) {
             withoutKey(finalErr, apiKey);
@@ -1138,7 +1143,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
 
         input.onStepEnd(step + 1);
 
-        // The answer was cut off: the caller hears it as an error, because a stream
+        // The answer was cut off or failed: the caller hears it as an error, because a stream
         // has no other way to say so. A tool call in it may be incomplete and does
         // not run.
         const { incompleteReason } = ending(finalResponse);

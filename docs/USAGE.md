@@ -40,7 +40,7 @@ Once the extension is active, navigate to **Settings → LLM → OpenAI** (or **
 
 | Field | Default | Description |
 |---|---|---|
-| Default model | `gpt-5.5` | The model used for all agent runs unless overridden. |
+| Default model | Latest | The model used for all agent runs unless overridden. "Latest" follows the newest Astra model in the list of your key. |
 | Service tier | `default` | Choose `default`, `flex`, or `priority`. |
 | API logging | Enabled | Write raw request/response JSON to the log directory for debugging. |
 | Prompt caching | Auto | Enabled automatically in development mode. |

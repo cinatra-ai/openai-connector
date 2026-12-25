@@ -14,7 +14,11 @@
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getOpenAIDeps } from "./deps";
+import { ModelListError } from "./latest-model";
+import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
+  CONNECTION_REPLACED_MESSAGE,
+  modelNotListedMessage,
   OPENAI_PARTIAL_SAVE_NOTICE_CODE,
   sanitizeConnectionServiceFailure,
 } from "./partial-save-outcome";
@@ -86,6 +90,37 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const existing = getOpenAIDeps().readOpenAIConnection();
     const defaultServiceTier = getDefaultOpenAIServiceTier();
     const apiKey = parsed.apiKey?.trim();
+    // The project and the organization the save ends with: the host store keeps the
+    // saved one when none is given, so the list is read for that one as well.
+    const projectId = parsed.projectId || existing?.projectId || undefined;
+    const organizationId = parsed.organizationId || existing?.organizationId || undefined;
+    // The model a person changed with this save: "" for "Latest", undefined when the
+    // form names none or the saved one.
+    const submittedModel = parsed.defaultModel === LATEST_MODEL_OPTION ? "" : parsed.defaultModel || undefined;
+    const newModel = submittedModel === (existing?.defaultModel ?? "") ? undefined : submittedModel;
+
+    // The saved key: the one the calls use, which the connection service can hold while
+    // the stored row still has a former one. A save with a new key replaces it and does
+    // not ask the service, which can be out of reach.
+    const savedKey = async () =>
+      apiKey
+        ? getOpenAIDeps().readOpenAIConnection()?.apiKey
+        : (await getConfiguredOpenAIConnection())?.apiKey;
+    // Another person can change the connection while this save works with the one it
+    // read. The key, the project and the organization count together, because the list
+    // of models is theirs. A connection that already is what this save writes is fine.
+    const scopeOf = (...scope: Array<string | undefined>) => JSON.stringify(scope.map((part) => part || ""));
+    const refuseWhenReplaced = async (keyAtStart: string | undefined) => {
+      const key = await savedKey();
+      const row = getOpenAIDeps().readOpenAIConnection();
+      const current = scopeOf(key, row?.projectId, row?.organizationId);
+      if (
+        current !== scopeOf(keyAtStart, existing?.projectId, existing?.organizationId) &&
+        current !== scopeOf(apiKey || keyAtStart, projectId, organizationId)
+      ) {
+        redirect(`${errorRedirectTo}?error=${encodeURIComponent(CONNECTION_REPLACED_MESSAGE)}`);
+      }
+    };
 
     // Validate the credential against the real OpenAI API BEFORE persisting
     // anything. `listAvailableOpenAIModels` validates the raw key directly (no
@@ -95,17 +130,28 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     // BEFORE this check, so a validation failure could still leave a readable
     // pointer).
     let availableModels: string[];
+    let keyAtStart: string | undefined;
 
     try {
+      keyAtStart = await savedKey();
       availableModels = await listAvailableOpenAIModels({
-        apiKey: apiKey || existing?.apiKey,
-        projectId: parsed.projectId || undefined,
-        organizationId: parsed.organizationId || undefined,
+        apiKey: apiKey || keyAtStart,
+        projectId,
+        organizationId,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unable to validate the OpenAI API connection.";
+      // Our own words only: another text can quote the key, and an address is kept in logs.
+      const message =
+        error instanceof ModelListError ? error.message : "Unable to validate the OpenAI API connection.";
       redirect(`${errorRedirectTo}?error=${encodeURIComponent(message)}`);
     }
+
+    if (newModel && !availableModels.includes(newModel)) {
+      redirect(`${errorRedirectTo}?error=${encodeURIComponent(modelNotListedMessage(newModel))}`);
+    }
+    // Before the new key reaches the connection service: from there on this save writes
+    // the whole connection it checked.
+    if (apiKey) await refuseWhenReplaced(keyAtStart);
 
     // Only NOW persist a new key to Nango — verify-before-persist: the sync
     // imports WITHOUT the auto-pointer, readback-verifies, and commits the
@@ -157,8 +203,8 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
       try {
         await syncOpenAIConnectionToNango({
           apiKey,
-          projectId: parsed.projectId || undefined,
-          organizationId: parsed.organizationId || undefined,
+          projectId,
+          organizationId,
         });
       } catch (error) {
         // SANITIZED before it reaches any sink (codex round 2). The reason comes
@@ -204,28 +250,28 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
 
     const configuredConnection = await getConfiguredOpenAIConnection({
       ...existing,
-      apiKey: apiKey || existing?.apiKey,
-      projectId: parsed.projectId || undefined,
-      organizationId: parsed.organizationId || undefined,
+      apiKey: apiKey || keyAtStart,
+      projectId,
+      organizationId,
       serviceTier: parsed.serviceTier || defaultServiceTier,
-      defaultModel: parsed.defaultModel || existing?.defaultModel,
     });
 
     if (!configuredConnection?.apiKey) {
       redirect(`${errorRedirectTo}?error=${encodeURIComponent("Connect OpenAI before saving the OpenAI settings.")}`);
     }
 
+    // Right before the write: from here on nothing is waited for.
+    if (!apiKey) await refuseWhenReplaced(keyAtStart);
+
     await getOpenAIDeps().updateOpenAIConnection({
-      apiKey: apiKey || existing?.apiKey,
-      projectId: parsed.projectId || undefined,
-      organizationId: parsed.organizationId || undefined,
+      // Without a new key the host store keeps the one it holds.
+      apiKey: apiKey || undefined,
+      projectId,
+      organizationId,
       serviceTier: parsed.serviceTier || defaultServiceTier,
-      defaultModel:
-        parsed.defaultModel && availableModels.includes(parsed.defaultModel)
-          ? parsed.defaultModel
-          : availableModels.includes("gpt-5.5")
-            ? "gpt-5.5"
-          : (availableModels[0] ?? "gpt-5.5"),
+      // Empty means the latest model. A save that does not change the model writes the
+      // one stored now, so it never ends a choice, also one made while it ran.
+      defaultModel: newModel ?? getOpenAIDeps().readOpenAIConnection()?.defaultModel ?? "",
       availableModels,
       promptCachingEnabled: parsed.promptCachingEnabled !== undefined
         ? parsed.promptCachingEnabled === "on" || parsed.promptCachingEnabled === "true"
