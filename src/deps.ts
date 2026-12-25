@@ -1,25 +1,7 @@
-// Host dependency injection for the openai connector.
-//
-// Decouples the connector from host-internal modules: `@/lib/database`
-// (connector-config + the openai connection row), `@/lib/openai-connection-store`
-// (host-shared — read by setup-status route, /configuration/llm, setup-wizard,
-// campaigns/actions, NOT relocatable into this package),
-// `@/lib/runtime-mode`, `@/lib/notifications`. The host binds concrete impls at
-// boot via `registerOpenAIConnector(deps)`; runtime functions resolve them via
-// `getOpenAIDeps()`.
-//
-// The deps slot is anchored on `globalThis` via a namespaced+versioned Symbol so
-// the boot-time registration and the runtime callers — which live in
-// SEPARATELY-COMPILED Next.js bundles (the /connectors + /configuration pages,
-// server actions, the skills settings form) that do NOT import the registrar —
-// resolve the SAME slot. A plain module-local binding would leave those bundles'
-// instance unregistered → getOpenAIDeps() would throw. (Same reason as the SDK
-// action-guard + apify/gemini/tailscale deps + email-connector registry.)
+// The connector owns the connection row. The host provides storage and key sealing.
+// Separate server bundles share the registered services through a global symbol.
 
-import type {
-  OpenAIConnection,
-  OpenAIConnectionUpdate,
-} from "./openai-connection-types";
+export type SealedSecret = { ciphertext: string; iv: string };
 
 /**
  * Structural shape of the Nango connection-storage surface the openai connector
@@ -99,13 +81,8 @@ export interface OpenAIConnectorDeps {
   // connector_config (raw connectorId key)
   readConnectorConfigFromDatabase: <T>(connectorId: string, fallback: T) => T;
   writeConnectorConfigToDatabase: (connectorId: string, value: unknown) => void;
-  // the openai connection row in the metadata store
-  readOpenAIConnectionFromDatabase: () => OpenAIConnection | null;
-  // host-shared openai-connection-store surface
-  readOpenAIConnection: () => OpenAIConnection | null;
-  updateOpenAIConnection: (input: OpenAIConnectionUpdate) => Promise<void>;
-  clearOpenAIConnection: () => Promise<void>;
-  updateOpenAILoggingEnabled: (loggingEnabled: boolean) => Promise<void>;
+  encryptSecret: (plaintext: string, aad?: string) => SealedSecret;
+  decryptSecret: (secret: SealedSecret, aad?: string) => string;
   // misc host singletons
   isAppDevelopmentMode: () => boolean;
   createNotification: (input: {

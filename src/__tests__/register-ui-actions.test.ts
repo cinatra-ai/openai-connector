@@ -51,8 +51,8 @@ const { readOpenAIConnectionMock } = vi.hoisted(() => ({
   })),
 }));
 
-vi.mock("../deps", () => ({
-  getOpenAIDeps: () => ({ readOpenAIConnection: readOpenAIConnectionMock }),
+vi.mock("../connection-store", () => ({
+  readOpenAIConnection: readOpenAIConnectionMock,
 }));
 
 import { registerOpenAIUiActions } from "../register-ui-actions";

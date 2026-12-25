@@ -6,6 +6,7 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
+- Changed: The OpenAI connector now stores its own connection settings and encrypted API key. If you saved a key before this change, enter it once more.
 - Changed: a connection without a chosen model uses the newest Astra model in OpenAI's own model list (`gpt-<version>-astra`; no preview or dated variant) for a call that names none. Each process reads the list with its first call and then once a day, and stores nothing. When the list cannot be read or holds no such model, the last answer for the same key in this process stays, and without one the declared default, now `gpt-6.3-astra`. A saved model stays a choice.
 - Changed: a call is sent with the effort its caller names, else `medium`. A model that does not take that effort gets none.
 - Changed: a caller's output limit means the answer. A model that thinks gets 25,000 tokens more for the thinking, up to its own maximum of 128,000. A call whose caller names no limit is sent without one.

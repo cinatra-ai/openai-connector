@@ -14,6 +14,7 @@
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getOpenAIDeps } from "./deps";
+import { clearOpenAIConnection, readOpenAIConnection, updateOpenAIConnection } from "./connection-store";
 import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
@@ -87,10 +88,10 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const redirectTo = rawRedirect.startsWith("/") ? rawRedirect : "/configuration/llm";
     const errorRedirectTo = redirectTo.startsWith("/setup") ? "/setup/ai?" : "/configuration/llm?modal=openai&";
 
-    const existing = getOpenAIDeps().readOpenAIConnection();
+    const existing = readOpenAIConnection();
     const defaultServiceTier = getDefaultOpenAIServiceTier();
     const apiKey = parsed.apiKey?.trim();
-    // The project and the organization the save ends with: the host store keeps the
+    // The project and the organization the save ends with: the store keeps the
     // saved one when none is given, so the list is read for that one as well.
     const projectId = parsed.projectId || existing?.projectId || undefined;
     const organizationId = parsed.organizationId || existing?.organizationId || undefined;
@@ -104,7 +105,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     // not ask the service, which can be out of reach.
     const savedKey = async () =>
       apiKey
-        ? getOpenAIDeps().readOpenAIConnection()?.apiKey
+        ? readOpenAIConnection()?.apiKey
         : // Past the cache, which can hold a key that was replaced.
           (await getConfiguredOpenAIConnection(undefined, { forceRefresh: true }))?.apiKey;
     // Another person can change the connection while this save works with the one it
@@ -113,7 +114,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const scopeOf = (...scope: Array<string | undefined>) => JSON.stringify(scope.map((part) => part || ""));
     const refuseWhenReplaced = async (keyAtStart: string | undefined) => {
       const key = await savedKey();
-      const row = getOpenAIDeps().readOpenAIConnection();
+      const row = readOpenAIConnection();
       const current = scopeOf(key, row?.projectId, row?.organizationId);
       if (
         current !== scopeOf(keyAtStart, existing?.projectId, existing?.organizationId) &&
@@ -264,15 +265,15 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     // Right before the write: from here on nothing is waited for.
     if (!apiKey) await refuseWhenReplaced(keyAtStart);
 
-    await getOpenAIDeps().updateOpenAIConnection({
-      // Without a new key the host store keeps the one it holds.
+    updateOpenAIConnection({
+      // Without a new key the store keeps the one it holds.
       apiKey: apiKey || undefined,
       projectId,
       organizationId,
       serviceTier: parsed.serviceTier || defaultServiceTier,
       // Empty means the latest model. A save that does not change the model writes the
       // one stored now, so it never ends a choice, also one made while it ran.
-      defaultModel: newModel ?? getOpenAIDeps().readOpenAIConnection()?.defaultModel ?? "",
+      defaultModel: newModel ?? readOpenAIConnection()?.defaultModel ?? "",
       availableModels,
       promptCachingEnabled: parsed.promptCachingEnabled !== undefined
         ? parsed.promptCachingEnabled === "on" || parsed.promptCachingEnabled === "true"
@@ -338,7 +339,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
   async function clearConnection(): Promise<void> {
     await requireManage();
     await clearOpenAIConnectionFromNango().catch(() => null);
-    await getOpenAIDeps().clearOpenAIConnection();
+    clearOpenAIConnection();
     redirect("/configuration/llm/initial-setup");
   }
 

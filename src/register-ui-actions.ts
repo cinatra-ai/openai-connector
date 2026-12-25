@@ -39,7 +39,7 @@ import {
   listAvailableOpenAIModels,
   resolveOpenAIDefaultModel,
 } from "./index";
-import { getOpenAIDeps } from "./deps";
+import { readOpenAIConnection } from "./connection-store";
 import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import type { OpenAIManageGuard } from "./actions-core";
@@ -254,7 +254,7 @@ export function registerOpenAIUiActions(
       // This read also says which model is the latest.
       const models = filterSelectableOpenAIModels(await listAvailableOpenAIModels(connection));
       const latest = await resolveOpenAIDefaultModel({ ...connection, defaultModel: undefined });
-      const chosen = getOpenAIDeps().readOpenAIConnection()?.defaultModel;
+      const chosen = readOpenAIConnection()?.defaultModel;
       const option = (model: string) => ({ value: model, label: model });
       // The form selects the first option when it could not load the saved values, so a
       // saved choice comes first: a save of another field then keeps it.
@@ -301,7 +301,7 @@ export function registerOpenAIUiActions(
     id: "currentConfig",
     handler: async (): Promise<Record<string, string>> => {
       await requireManage();
-      const connection = getOpenAIDeps().readOpenAIConnection();
+      const connection = readOpenAIConnection();
       const out: Record<string, string> = {};
       // Connection (apiKey deliberately omitted — write-only).
       if (connection?.projectId) out.projectId = connection.projectId;
@@ -324,7 +324,7 @@ export function registerOpenAIUiActions(
     handler: async (input: unknown): Promise<BannerResult> => {
       await requireManage();
       const snapshot: OpenAIConnectionSnapshot = {
-        serviceTier: getOpenAIDeps().readOpenAIConnection()?.serviceTier,
+        serviceTier: readOpenAIConnection()?.serviceTier,
       };
       return runWrite(() => actions.saveConnection(connectionFormData(input, snapshot)), "saved");
     },

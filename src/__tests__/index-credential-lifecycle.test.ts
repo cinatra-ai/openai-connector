@@ -24,7 +24,7 @@ function makeDeps(opts: {
   configured?: boolean;
   savedConnection?: SavedConn;
   credentials?: unknown; // what getCredentials returns (readback + read)
-  dbRow?: Record<string, unknown> | null; // readOpenAIConnectionFromDatabase / readOpenAIConnection
+  dbRow?: Record<string, unknown> | null;
 }) {
   let savedConnection: SavedConn = opts.savedConnection ?? null;
   const dbRow = opts.dbRow ?? null;
@@ -53,8 +53,10 @@ function makeDeps(opts: {
   };
 
   const deps = {
-    readOpenAIConnectionFromDatabase: vi.fn(() => dbRow),
-    readOpenAIConnection: vi.fn(() => dbRow),
+    readConnectorConfigFromDatabase: vi.fn(() =>
+      dbRow?.apiKey ? { ...dbRow, apiKey: { ciphertext: "sealed", iv: "iv" } } : dbRow,
+    ),
+    decryptSecret: vi.fn(() => dbRow?.apiKey),
     isAppDevelopmentMode: vi.fn(() => false),
     nango,
   } as unknown as OpenAIConnectorDeps;

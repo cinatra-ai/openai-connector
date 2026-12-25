@@ -1,9 +1,4 @@
-// Connection types owned by the openai connector (decoupled from `@/lib/types`).
-//
-// The host `@/lib/openai-connection-store` persists/returns this shape; the
-// connector cannot import the host type without re-anchoring to `src/`, so the
-// contract is duplicated here. Keep in sync with the host store's
-// `OpenAIConnection` shape — the injected deps are typed against THIS.
+// The connector opens the sealed key only for callers reading the connection.
 
 export type OpenAIServiceTier = "default" | "flex" | "priority";
 

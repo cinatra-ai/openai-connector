@@ -27,7 +27,10 @@ function activate(row: StoredRow) {
         "X-Cinatra-MCP-Client-Scope": "mcp",
       }),
     },
-    "@cinatra-ai/host:openai-connection": { readRowFromDatabase: () => row },
+    "@cinatra-ai/host:connector-config": {
+      read: () => ({ ...row, apiKey: { ciphertext: "sealed", iv: "iv" } }),
+    },
+    "@cinatra-ai/host:secrets-codec": { decryptSecret: () => row.apiKey },
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
     "nango-system": { isNangoConfigured: () => false },
   };

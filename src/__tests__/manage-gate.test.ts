@@ -87,11 +87,8 @@ function activate(guard: Guard) {
       read: (_key: string, fallback: unknown) => fallback,
       write: () => {},
     }),
-    "@cinatra-ai/host:openai-connection": port("connection", {
-      readRowFromDatabase: () => null,
-      read: () => null,
-      update: async () => {},
-      clear: async () => {},
+    "@cinatra-ai/host:secrets-codec": port("codec", {
+      encryptSecret: () => ({ ciphertext: "sealed", iv: "iv" }),
     }),
     "@cinatra-ai/host:mcp-self-client": port("selfClient", { buildHeaders: () => ({}) }),
     "@cinatra-ai/host:runtime-mode": port("runtime", { isDevelopment: () => false }),
@@ -164,8 +161,8 @@ function credentials(): FormData {
   return formData;
 }
 
-const SAVE_WRITES = ["network.fetch", "nango.importNangoConnection", "connection.update"];
-const CLEAR_WRITES = ["nango.deleteNangoConnection", "connection.clear"];
+const SAVE_WRITES = ["network.fetch", "nango.importNangoConnection", "codec.encryptSecret", "config.write"];
+const CLEAR_WRITES = ["nango.deleteNangoConnection", "config.write"];
 
 const WRITE_ROADS: Array<{
   road: string;

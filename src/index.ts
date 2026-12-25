@@ -3,6 +3,7 @@ import { OPENAI_LOG_CAPTURE_CHANNEL } from "./log-capture-channel";
 import { resolveLoggingEnabled } from "./logging-policy";
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
 import { getOpenAIDeps } from "./deps";
+import { readOpenAIConnection, updateOpenAILoggingEnabled } from "./connection-store";
 import type { OpenAIServiceTier } from "./openai-connection-types";
 import { latestModel, listModels, ModelListError } from "./latest-model";
 import { withoutKey } from "./without-key";
@@ -120,7 +121,7 @@ export function buildOpenAIRequestHeaders(input: {
 }
 
 function isOpenAILoggingEnabled() {
-  const connection = getOpenAIDeps().readOpenAIConnectionFromDatabase();
+  const connection = readOpenAIConnection();
   // Default OFF everywhere (cinatra#2581 "dev-off" ruling): an explicit
   // stored preference wins; unset is OFF regardless of runtime mode.
   return resolveLoggingEnabled(connection?.loggingEnabled);
@@ -131,7 +132,7 @@ function sleep(milliseconds: number) {
 }
 
 export function getOpenAILoggingSettings() {
-  const connection = getOpenAIDeps().readOpenAIConnectionFromDatabase();
+  const connection = readOpenAIConnection();
   return {
     enabled: resolveLoggingEnabled(connection?.loggingEnabled),
     // Host-resolved (cinatra#981) — this connector no longer owns a raw
@@ -141,7 +142,7 @@ export function getOpenAILoggingSettings() {
 }
 
 export async function saveOpenAILoggingSettings(enabled: boolean) {
-  await getOpenAIDeps().updateOpenAILoggingEnabled(enabled);
+  updateOpenAILoggingEnabled(enabled);
 }
 
 /**
@@ -204,7 +205,7 @@ export async function getConfiguredOpenAIConnection(
   connection?: OpenAIConnectionConfig,
   opts?: { forceRefresh?: boolean },
 ) {
-  const storedConnection = getOpenAIDeps().readOpenAIConnectionFromDatabase() as Partial<OpenAIConnectionConfig> | null;
+  const storedConnection = readOpenAIConnection();
   const nangoApiKey = await getConfiguredOpenAIAPIKey(opts);
   const directApiKey =
     typeof connection?.apiKey === "string" && connection.apiKey.trim().length > 0

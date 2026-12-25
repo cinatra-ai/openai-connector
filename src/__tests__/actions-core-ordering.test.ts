@@ -42,7 +42,11 @@ import {
   type OpenAIConnectorDeps,
 } from "../deps";
 
-const updateOpenAIConnection = vi.fn(async () => {});
+const updateOpenAIConnection = vi.hoisted(() => vi.fn());
+vi.mock("../connection-store", () => ({
+  readOpenAIConnection: () => stored,
+  updateOpenAIConnection,
+}));
 // Typed param (the deps contract's own notification payload) so
 // `.mock.calls[0][0]` is well-typed under strict tsc — a zero-arg `vi.fn` gives
 // `calls` the element type `[]`, and indexing that is TS2493 even through `?.`.
@@ -56,8 +60,6 @@ let stored: { apiKey?: string; projectId?: string };
 function installDeps() {
   stored = {};
   const deps = {
-    readOpenAIConnection: () => stored,
-    updateOpenAIConnection,
     createNotification,
     nango: {
       isConfigured: () => true,
