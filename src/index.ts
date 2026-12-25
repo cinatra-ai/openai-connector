@@ -8,6 +8,9 @@ import { latestModel, listModels, ModelListError } from "./latest-model";
 import { withoutKey } from "./without-key";
 import { effortFor, outputLimitFor, serviceTierFor } from "./model-rules";
 
+// For the host's own page of the providers, which offers "Latest" as well.
+export { LATEST_MODEL_OPTION } from "./model-rules";
+
 // Re-exported from the cycle-safe leaf (./log-capture-channel) — defining the
 // `const` in the barrel caused an ESM Temporal Dead Zone ReferenceError
 // under the circular import barrel ⇄ src/lib/logging.ts. Importing from the

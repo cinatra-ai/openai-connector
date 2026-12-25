@@ -85,7 +85,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
 
     const rawRedirect = (formData.get("redirectTo") as string | null)?.trim() ?? "";
     const redirectTo = rawRedirect.startsWith("/") ? rawRedirect : "/configuration/llm";
-    const errorRedirectTo = redirectTo.startsWith("/setup") ? "/setup/ai" : "/configuration/llm?modal=openai";
+    const errorRedirectTo = redirectTo.startsWith("/setup") ? "/setup/ai?" : "/configuration/llm?modal=openai&";
 
     const existing = getOpenAIDeps().readOpenAIConnection();
     const defaultServiceTier = getDefaultOpenAIServiceTier();
@@ -118,7 +118,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
         current !== scopeOf(keyAtStart, existing?.projectId, existing?.organizationId) &&
         current !== scopeOf(apiKey || keyAtStart, projectId, organizationId)
       ) {
-        redirect(`${errorRedirectTo}?error=${encodeURIComponent(CONNECTION_REPLACED_MESSAGE)}`);
+        redirect(`${errorRedirectTo}error=${encodeURIComponent(CONNECTION_REPLACED_MESSAGE)}`);
       }
     };
 
@@ -143,11 +143,11 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
       // Our own words only: another text can quote the key, and an address is kept in logs.
       const message =
         error instanceof ModelListError ? error.message : "Unable to validate the OpenAI API connection.";
-      redirect(`${errorRedirectTo}?error=${encodeURIComponent(message)}`);
+      redirect(`${errorRedirectTo}error=${encodeURIComponent(message)}`);
     }
 
     if (newModel && !availableModels.includes(newModel)) {
-      redirect(`${errorRedirectTo}?error=${encodeURIComponent(modelNotListedMessage(newModel))}`);
+      redirect(`${errorRedirectTo}error=${encodeURIComponent(modelNotListedMessage(newModel))}`);
     }
     // Before the new key reaches the connection service: from there on this save writes
     // the whole connection it checked.
@@ -227,7 +227,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
           );
         } catch {
           redirect(
-            `${errorRedirectTo}?error=${encodeURIComponent(
+            `${errorRedirectTo}error=${encodeURIComponent(
               "The OpenAI key was validated but could not be saved: the stored connection-service pointer could not be cleared, so an unverified credential might still resolve. Nothing was changed — retry.",
             )}`,
           );
@@ -257,7 +257,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     });
 
     if (!configuredConnection?.apiKey) {
-      redirect(`${errorRedirectTo}?error=${encodeURIComponent("Connect OpenAI before saving the OpenAI settings.")}`);
+      redirect(`${errorRedirectTo}error=${encodeURIComponent("Connect OpenAI before saving the OpenAI settings.")}`);
     }
 
     // Right before the write: from here on nothing is waited for.
