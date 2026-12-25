@@ -14,6 +14,7 @@
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getOpenAIDeps } from "./deps";
+import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
   KEY_REPLACED_MESSAGE,
@@ -109,7 +110,9 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
         organizationId: parsed.organizationId || undefined,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unable to validate the OpenAI API connection.";
+      // Our own words only: another text can quote the key, and an address is kept in logs.
+      const message =
+        error instanceof ModelListError ? error.message : "Unable to validate the OpenAI API connection.";
       redirect(`${errorRedirectTo}?error=${encodeURIComponent(message)}`);
     }
 

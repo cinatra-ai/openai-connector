@@ -126,9 +126,10 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
     expect(requireManage).toHaveBeenCalledTimes(1);
     // gpt-5.4-mini filtered out.
     expect(out.options).toEqual([
+      // The saved choice first.
+      { value: "gpt-5.6", label: "gpt-5.6" },
       { value: "latest", label: "Latest (gpt-6.3-astra)" },
       { value: "gpt-5.5", label: "gpt-5.5" },
-      { value: "gpt-5.6", label: "gpt-5.6" },
     ]);
   });
 

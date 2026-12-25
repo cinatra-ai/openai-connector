@@ -7,6 +7,7 @@ import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 // connector-local now). Zero behavior change: the connector's logging-enabled
 // check + redaction still apply unchanged.
 import { writeOpenAILogFile } from "../index";
+import { withoutKey } from "../without-key";
 import { getOpenAIDeps } from "../deps";
 import type {
   LlmProviderAdapter,
@@ -588,6 +589,11 @@ function extractOpenAIUsage(response: unknown): LlmUsageData | undefined {
 export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig): LlmProviderAdapter {
   const client = createClient(connection);
   const model = connection.defaultModel || DECLARED_DEFAULT_OPENAI_MODEL;
+  const { apiKey } = connection;
+  const refuse = (error: unknown) => {
+    throw withoutKey(error, apiKey);
+  };
+  const log = (entry: Parameters<typeof writeOpenAILogFile>[0]) => writeOpenAILogFile({ ...entry, apiKey });
 
   return {
     provider: "openai",
@@ -638,7 +644,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           store: connection.promptCachingEnabled !== false,
         };
 
-        await writeOpenAILogFile({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: requestBody });
+        await log({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: requestBody });
 
 
         try {
@@ -648,6 +654,8 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             stream: false,
           } as Parameters<typeof client.responses.create>[0]);
         } catch (apiError) {
+          // Before the error is logged or thrown.
+          withoutKey(apiError, apiKey);
           // 424 means OpenAI could not enumerate the cinatra MCP server's hosted
           // tool list — the instance's public MCP URL was unreachable from the
           // provider (#500). In development that URL is often briefly down
@@ -675,7 +683,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
               stream: false,
             } as Parameters<typeof client.responses.create>[0]);
           } else if (recovery.kind === "fail") {
-            await writeOpenAILogFile({
+            await log({
               label: `${logLabel}-step-${step + 1}`,
               kind: "response",
               body: { error: String(apiError), message: recovery.message },
@@ -685,7 +693,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             (wrapped as { cause?: unknown }).cause = apiError;
             throw wrapped;
           } else {
-            await writeOpenAILogFile({
+            await log({
               label: `${logLabel}-step-${step + 1}`,
               kind: "response",
               body: { error: String(apiError), message: apiError instanceof Error ? apiError.message : undefined },
@@ -694,7 +702,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           }
         }
 
-        await writeOpenAILogFile({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: response }).catch(() => {});
+        await log({ label: `${logLabel}-step-${step + 1}`, kind: "response", body: response }).catch(() => {});
 
         // A response that was cut off can end inside a tool call's arguments, so
         // none of its tool calls runs.
@@ -844,7 +852,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           store: connection.promptCachingEnabled !== false,
         };
 
-        await writeOpenAILogFile({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: requestBody });
+        await log({ label: `${logLabel}-step-${step + 1}`, kind: "request", body: requestBody });
 
         // Track pending tool calls during this step. Declared at STEP scope (used
         // after the attempt loop below) but RESET at the start of every attempt so
@@ -982,13 +990,14 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
 
                 case "error": {
                   const errorMsg = (event as { message?: string }).message ?? "OpenAI stream error";
-                  input.onError(new Error(errorMsg));
+                  input.onError(new Error(withoutKey(errorMsg, apiKey)));
                   break;
                 }
               }
             }
           } catch (error) {
-            streamIterationError = error instanceof Error ? error : new Error("OpenAI stream failed");
+            streamIterationError =
+              error instanceof Error ? withoutKey(error, apiKey) : new Error("OpenAI stream failed");
             console.error(`[openai.ts] Stream iteration error at step ${step + 1}:`, streamIterationError.message, streamIterationError);
           }
 
@@ -1037,7 +1046,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             continue attempt;
           }
           if (recovery.kind === "fail") {
-            await writeOpenAILogFile({
+            await log({
               label: `${logLabel}-step-${step + 1}`,
               kind: "response",
               body: { error: String(classifyError), message: recovery.message },
@@ -1057,7 +1066,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           break attempt;
         }
         if (recovered) break; // a real (non-recoverable) step error was surfaced
-        await writeOpenAILogFile({
+        await log({
           label: `${logLabel}-step-${step + 1}`,
           kind: "response",
           body: { status: (finalResponse as { status?: string }).status, output: (finalResponse as { output?: unknown }).output },
@@ -1282,14 +1291,16 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           : {}),
       };
 
-      await writeOpenAILogFile({ label: logLabel, kind: "request", body: requestBody });
+      await log({ label: logLabel, kind: "request", body: requestBody });
 
-      const response = await client.responses.create({
-        ...requestBody,
-        stream: false,
-      } as Parameters<typeof client.responses.create>[0]);
+      const response = await client.responses
+        .create({
+          ...requestBody,
+          stream: false,
+        } as Parameters<typeof client.responses.create>[0])
+        .catch(refuse);
 
-      await writeOpenAILogFile({ label: logLabel, kind: "response", body: response });
+      await log({ label: logLabel, kind: "response", body: response });
 
       // Extract text from response. This site previously checked no item
       // type at all — it read output_text from ANY item and relied on the
@@ -1323,10 +1334,12 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
     // -----------------------------------------------------------------------
     async uploadFile(input: UploadFileInput): Promise<LlmFileReference> {
       const file = new File([new Uint8Array(input.content)], input.filename, { type: input.mimeType });
-      const uploaded = await client.files.create({
-        file,
-        purpose: (input.purpose ?? "user_data") as "assistants" | "fine-tune" | "batch" | "user_data" | "evals",
-      });
+      const uploaded = await client.files
+        .create({
+          file,
+          purpose: (input.purpose ?? "user_data") as "assistants" | "fine-tune" | "batch" | "user_data" | "evals",
+        })
+        .catch(refuse);
       return { id: uploaded.id, provider: "openai" };
     },
 

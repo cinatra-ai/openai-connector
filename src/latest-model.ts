@@ -17,19 +17,12 @@ type Latest = {
   model: string;
   /** When the last read ended, a failed one included, on the process's own clock. */
   readAt: number | null;
-  /** The read under way, which calls that arrive meanwhile share. */
-  reading: Promise<void> | null;
+  /** The read under way. Everybody who needs the list meanwhile waits for this one, so
+   *  an older read can never end after a newer one. */
+  reading: Promise<string[]> | null;
 };
 
 const latestByKey = new Map<string, Latest>();
-
-/** What the log says about a failed read: the HTTP status or the kind of error. Never
- *  its message, which can quote the key. */
-function failureClass(error: unknown): string {
-  const status = (error as { status?: unknown } | null)?.status;
-  if (typeof status === "number") return `HTTP ${status}`;
-  return error instanceof Error ? error.name : "unknown error";
-}
 
 function latestFor(key: OpenAIKey): Latest {
   const id = JSON.stringify([key.apiKey, key.projectId ?? "", key.organizationId ?? ""]);
@@ -41,44 +34,82 @@ function latestFor(key: OpenAIKey): Latest {
   return latest;
 }
 
-/** Takes the latest model of the key from a list that was read. */
-export function keepLatestFrom(key: OpenAIKey, listed: string[]): void {
-  const latest = latestFor(key);
-  const newest = newestAstraModel(listed);
-  if (newest) {
-    latest.model = newest;
-  } else {
-    console.warn(
-      "[openai-connector] no model in OpenAI's list belongs to the default class; the last known one stays.",
+/** Why there is no list, in this connector's own words: a page, an address and a log
+ *  can show it. OpenAI's own text stays out, because it can quote the key. */
+export class ModelListError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+  ) {
+    super(message);
+    this.name = "ModelListError";
+  }
+}
+
+/** The ids of an answer of OpenAI's model list. An answer that is no readable list, or
+ *  that names no model, is an error: it says nothing about the models of the key. */
+async function modelIdsOf(response: Response): Promise<string[]> {
+  if (!response.ok) {
+    throw new ModelListError(
+      `OpenAI refused to list its models (HTTP ${response.status}). Check the API key, the project and the organization.`,
+      response.status,
     );
   }
-  latest.readAt = performance.now();
+  const { data } = (await response.json()) as { data: Array<{ id: string }> };
+  const ids = data.map(({ id }) => id.trim());
+  if (ids.length === 0) throw new SyntaxError("no model list");
+  return ids.sort((left, right) => left.localeCompare(right));
+}
+
+/** What the log says about a failed read: the HTTP status or the kind of error. */
+function failureClass(error: unknown): string {
+  if (error instanceof ModelListError) return `HTTP ${error.status}`;
+  return error instanceof Error ? error.name : "unknown error";
+}
+
+/** Asks OpenAI for the list with the key. */
+type ListRequest = (signal: AbortSignal) => Promise<Response>;
+
+async function readOnce(latest: Latest, request: ListRequest): Promise<string[]> {
+  try {
+    const ids = await modelIdsOf(await request(AbortSignal.timeout(READ_TIMEOUT_MS)));
+    const newest = newestAstraModel(ids);
+    if (newest) {
+      latest.model = newest;
+    } else {
+      console.warn(
+        "[openai-connector] no model in OpenAI's list belongs to the default class; the last known one stays.",
+      );
+    }
+    return ids;
+  } catch (error) {
+    console.warn(
+      "[openai-connector] OpenAI's model list could not be read; the last known latest model stays:",
+      failureClass(error),
+    );
+    throw error instanceof ModelListError
+      ? error
+      : new ModelListError("OpenAI's model list could not be read. Try again later.");
+  } finally {
+    latest.readAt = performance.now();
+    latest.reading = null;
+  }
+}
+
+/** The models this key can use, from the read under way or else from a new one. Every
+ *  read also says which model is the latest. Throws a `ModelListError`. */
+export async function listModels(key: OpenAIKey, request: ListRequest): Promise<string[]> {
+  const latest = latestFor(key);
+  latest.reading ??= readOnce(latest, request);
+  return [...(await latest.reading)];
 }
 
 /** The latest model for this key. The first call of the process and then one call a
- *  day read the list through `readList`, which hands it to `keepLatestFrom`. Never
- *  throws. */
-export async function latestOpenAIModel(
-  key: OpenAIKey,
-  readList: (signal: AbortSignal) => Promise<unknown>,
-): Promise<string> {
+ *  day read the list. Never throws. */
+export async function latestModel(key: OpenAIKey, request: ListRequest): Promise<string> {
   const latest = latestFor(key);
-  if (!latest.reading && (latest.readAt === null || performance.now() - latest.readAt >= READ_INTERVAL_MS)) {
-    latest.reading = readList(AbortSignal.timeout(READ_TIMEOUT_MS))
-      .then(
-        () => {},
-        (error) => {
-          latest.readAt = performance.now();
-          console.warn(
-            "[openai-connector] OpenAI's model list could not be read; the last known latest model stays:",
-            failureClass(error),
-          );
-        },
-      )
-      .finally(() => {
-        latest.reading = null;
-      });
+  if (latest.reading || latest.readAt === null || performance.now() - latest.readAt >= READ_INTERVAL_MS) {
+    await listModels(key, request).catch(() => {});
   }
-  await latest.reading;
   return latest.model;
 }

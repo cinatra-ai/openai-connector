@@ -4,7 +4,8 @@ import { resolveLoggingEnabled } from "./logging-policy";
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
 import { getOpenAIDeps } from "./deps";
 import type { OpenAIServiceTier } from "./openai-connection-types";
-import { keepLatestFrom, latestOpenAIModel } from "./latest-model";
+import { latestModel, listModels, ModelListError } from "./latest-model";
+import { withoutKey } from "./without-key";
 import { effortFor, outputLimitFor, serviceTierFor } from "./model-rules";
 
 // Re-exported from the cycle-safe leaf (./log-capture-channel) — defining the
@@ -54,15 +55,6 @@ export function filterVisibleOpenAIModels(models: string[]): string[] {
 export function filterSelectableOpenAIModels(models: string[]): string[] {
   return models.filter((m) => !/mini|nano/i.test(m));
 }
-
-type OpenAIModelListResponse = {
-  data?: Array<{
-    id?: string;
-  }>;
-  error?: {
-    message?: string;
-  };
-};
 
 type OpenAIResponse = {
   status?: string;
@@ -162,6 +154,8 @@ export async function writeOpenAILogFile(input: {
   label: string;
   kind: "request" | "response";
   body: unknown;
+  /** The key of the call, which the entry must not hold. */
+  apiKey?: string;
 }) {
   if (!isOpenAILoggingEnabled()) {
     return;
@@ -174,7 +168,7 @@ export async function writeOpenAILogFile(input: {
   // Strip Bearer tokens from MCP headers / authorization_token before they
   // hit disk. The OpenAI request body carries the resolved
   // Authorization header for every injected `type: "mcp"` server.
-  const content = redactAuthorizationDeep(rawContent);
+  const content = withoutKey(redactAuthorizationDeep(rawContent), input.apiKey);
   await getOpenAIDeps().captureLog(OPENAI_LOG_CAPTURE_CHANNEL, {
     label: input.label,
     kind: input.kind,
@@ -238,10 +232,21 @@ export async function getConfiguredOpenAIConnection(connection?: OpenAIConnectio
 /** The model of a call that names none: the one a person chose, else the latest. */
 export async function resolveOpenAIDefaultModel(connection: OpenAIConnectionConfig): Promise<string> {
   if (connection.defaultModel) return connection.defaultModel;
-  const { apiKey = "", projectId, organizationId } = connection;
-  return latestOpenAIModel({ apiKey, projectId, organizationId }, (signal) =>
-    listAvailableOpenAIModels({ apiKey, projectId, organizationId, signal }),
-  );
+  return latestModel(...modelListOf(connection));
+}
+
+/** The key whose list counts, and the request for that list. The request is not in the
+ *  request log, and its time limit covers the whole read. */
+function modelListOf({ apiKey = "", projectId, organizationId }: OpenAIConnectionConfig) {
+  const key = { apiKey, projectId, organizationId };
+  const request = async (signal: AbortSignal) =>
+    fetch("https://api.openai.com/v1/models", {
+      method: "GET",
+      headers: buildOpenAIRequestHeaders(key),
+      cache: "no-store",
+      signal,
+    });
+  return [key, request] as const;
 }
 
 // Accepts both the `{ apiKey: string }` object shape and the raw-string
@@ -370,7 +375,6 @@ export async function listAvailableOpenAIModels(input: {
   apiKey?: string;
   projectId?: string;
   organizationId?: string;
-  signal?: AbortSignal;
 }) {
   const resolvedConnection = input.apiKey
     ? ({
@@ -384,39 +388,10 @@ export async function listAvailableOpenAIModels(input: {
       });
 
   if (!resolvedConnection?.apiKey) {
-    throw new Error("OpenAI is not connected.");
+    throw new ModelListError("OpenAI is not connected.");
   }
 
-  // Not in the request log: OpenAI's refusal can quote the key, and the time limit
-  // of the caller's signal has to cover the whole read.
-  const response = await fetch("https://api.openai.com/v1/models", {
-    method: "GET",
-    headers: buildOpenAIRequestHeaders({
-      apiKey: resolvedConnection.apiKey,
-      organizationId: resolvedConnection.organizationId,
-      projectId: resolvedConnection.projectId,
-    }),
-    cache: "no-store",
-    signal: input.signal,
-  });
-
-  const rawBody = await response.text();
-  const payload = parseJsonResponseBody<OpenAIModelListResponse>(rawBody) ?? {};
-
-  if (!response.ok) {
-    throw Object.assign(new Error(payload.error?.message ?? "Unable to load available OpenAI models."), {
-      status: response.status,
-    });
-  }
-
-  const models = (payload.data ?? [])
-    .map((model) => model.id?.trim())
-    .filter((model): model is string => Boolean(model))
-    .sort((left, right) => left.localeCompare(right));
-  // Whoever reads the list, the latest model of the key comes from it from then on.
-  const { apiKey, projectId, organizationId } = resolvedConnection;
-  keepLatestFrom({ apiKey, projectId, organizationId }, models);
-  return models;
+  return listModels(...modelListOf(resolvedConnection));
 }
 
 function parseJsonResponseBody<T>(rawBody: string): T | null {
@@ -529,8 +504,9 @@ export async function callOpenAIResponsesDetailed(input: {
     max_output_tokens: input.maxOutputTokens ? outputLimitFor(model, input.maxOutputTokens) : undefined,
   };
 
-  return executeOpenAIResponsesRequest({
-    connection: resolvedConnection,
+  // With the key the model was found with, also when it is replaced meanwhile.
+  return sendResponsesRequest({
+    connection: { ...resolvedConnection, apiKey },
     requestBody,
     signal: input.signal,
     logLabel: input.logLabel,
@@ -543,18 +519,25 @@ export async function executeOpenAIResponsesRequest(input: {
   signal?: AbortSignal;
   logLabel?: string;
 }) {
-  const resolvedConnection = await getConfiguredOpenAIConnection(input.connection);
-  const apiKey = resolvedConnection?.apiKey;
+  const connection = await getConfiguredOpenAIConnection(input.connection);
+  return connection?.apiKey
+    ? sendResponsesRequest({ ...input, connection: { ...connection, apiKey: connection.apiKey } })
+    : null;
+}
 
-  if (!apiKey) {
-    return null;
-  }
-
+async function sendResponsesRequest(input: {
+  connection: OpenAIConnectionConfig & { apiKey: string };
+  requestBody: OpenAIResponsesRequestBody;
+  signal?: AbortSignal;
+  logLabel?: string;
+}) {
+  const { apiKey, organizationId, projectId } = input.connection;
   const logLabel = input.logLabel ?? "openai-responses";
   await writeOpenAILogFile({
     label: logLabel,
     kind: "request",
     body: input.requestBody,
+    apiKey,
   });
 
   for (let attempt = 0; attempt <= OPENAI_TRANSIENT_RETRY_DELAYS_MS.length; attempt += 1) {
@@ -564,8 +547,8 @@ export async function executeOpenAIResponsesRequest(input: {
         signal: input.signal,
         headers: buildOpenAIRequestHeaders({
           apiKey,
-          organizationId: resolvedConnection?.organizationId,
-          projectId: resolvedConnection?.projectId,
+          organizationId,
+          projectId,
           contentType: "application/json",
         }),
         body: JSON.stringify(input.requestBody),
@@ -576,6 +559,7 @@ export async function executeOpenAIResponsesRequest(input: {
         label: logLabel,
         kind: "response",
         body: rawBody,
+        apiKey,
       });
       const payload = parseJsonResponseBody<OpenAIResponse>(rawBody);
 
@@ -623,6 +607,7 @@ export async function executeOpenAIResponsesRequest(input: {
           null,
           2,
         ),
+        apiKey,
       });
 
       if (canRetry) {
@@ -630,7 +615,7 @@ export async function executeOpenAIResponsesRequest(input: {
         continue;
       }
 
-      throw error;
+      throw withoutKey(error, apiKey);
     }
   }
 

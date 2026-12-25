@@ -49,7 +49,7 @@ function activate(row: StoredRow) {
 }
 
 const fetchMock = vi.fn(
-  async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ data: [] })),
+  async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ data: [{ id: "gpt-6.3-astra" }] })),
 );
 
 /** The one request sent: its URL and its sorted lower-case header names. */

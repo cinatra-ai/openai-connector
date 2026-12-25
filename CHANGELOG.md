@@ -11,7 +11,10 @@ All notable changes to this project are documented here. This project adheres to
 - Changed: a caller's output limit means the answer. A model that thinks gets 25,000 tokens more for the thinking, up to its own maximum of 128,000. A call whose caller names no limit is sent without one.
 - Changed: an answer that was cut off is reported: `status` and `incompleteReason` carry what OpenAI says, a stream ends with an error, and no tool call of such an answer runs.
 - Changed: the attachment statement covers every GPT model.
-- Security: the request log no longer holds the read of OpenAI's model list. A refusal of that read can quote the key, and the log kept it as it came.
+- Changed: the setup page shows an error of OpenAI with our own sentence.
+- Fixed: an answer of the model list that cannot be read is an error. It no longer counts as an empty list, which ended a chosen model.
+- Fixed: a responses call goes out with the key its default model was found with, also when the key is replaced meanwhile.
+- Changed: the select puts a saved model first, so a form that could not load the saved values keeps it.
 - Fixed: a connection set to the flex tier runs GPT-6.2 and newer models on the standard tier, because OpenAI does not offer flex for them.
 - Fixed: an error of a responses call carries the HTTP status.
 - Added: the connector states through `readPricing` that asynchronous batch work of each model it offers costs half the synchronous rate. It states no text price: a host keeps taking that from a price a person entered or from its price list. A host that does not read the statement keeps its own batch rate.
