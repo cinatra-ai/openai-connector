@@ -108,7 +108,7 @@ export async function listModels(key: OpenAIKey, request: ListRequest): Promise<
  *  day read the list. Never throws. */
 export async function latestModel(key: OpenAIKey, request: ListRequest): Promise<string> {
   const latest = latestFor(key);
-  if (latest.reading || latest.readAt === null || performance.now() - latest.readAt >= READ_INTERVAL_MS) {
+  if (latest.readAt === null || performance.now() - latest.readAt >= READ_INTERVAL_MS) {
     await listModels(key, request).catch(() => {});
   }
   return latest.model;

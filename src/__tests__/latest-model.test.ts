@@ -730,6 +730,11 @@ it("withoutKey cleans an error in place, its stack and its cause included, and c
   expect(withoutKey(body, "made-up-key")).toEqual({ a: ["[API key]", 1, null] });
   expect(body.a[0]).toBe("made-up-key");
   expect(withoutKey("text", undefined)).toBe("text");
+  // The runtime's own error of an aborted call has a read-only message.
+  const aborted = new AbortController();
+  aborted.abort();
+  expect(withoutKey(aborted.signal.reason, "made-up-key")).toMatchObject({ name: "AbortError" });
+  expect(withoutKey(new DOMException("made-up-key"), "made-up-key").message).toBe("[API key]");
 });
 
 it("the visible models include a version without a minor number", async () => {

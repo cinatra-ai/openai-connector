@@ -18,7 +18,9 @@ export function withoutKey<T>(value: T, apiKey: string | undefined): T {
       seen.add(part);
       const error = part as Error & Record<string, unknown>;
       for (const name of ["message", "stack", "cause", "error"]) {
-        if (error[name] !== undefined) error[name] = clean(error[name]);
+        const cleaned = clean(error[name]);
+        // The message of an aborted call is read-only, so it is not assigned.
+        if (cleaned !== error[name]) Object.defineProperty(error, name, { value: cleaned, configurable: true });
       }
       return part;
     }
