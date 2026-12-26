@@ -6,6 +6,8 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
+- Fixed: Settings and Disconnect remain available when Nango cannot return the saved key. Ordered failover skips OpenAI in that case.
+- Fixed: You can switch back to Standard. Disconnect reports an absent connection, and failed settings saves without a new key report a settings error.
 - Changed: Only the connection service stores the OpenAI API key. Every save verifies a fresh copy before switching the key and its settings together.
 - Fixed: Saving and disconnecting warn you if the service may still hold the previous key. Disconnecting preserves logging and prompt caching preferences.
 - Changed: a connection without a chosen model uses the newest Astra model in OpenAI's own model list (`gpt-<version>-astra`; no preview or dated variant) for a call that names none. Each process reads the list with its first call and then once a day, and stores nothing. When the list cannot be read or holds no such model, the last answer for the same key in this process stays, and without one the declared default, now `gpt-6.3-astra`. A saved model stays a choice.

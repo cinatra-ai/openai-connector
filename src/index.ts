@@ -4,7 +4,7 @@ import { resolveLoggingEnabled } from "./logging-policy";
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
 import { readSavedConnection, savedPointer } from "./connection-changes";
 import { getOpenAIDeps } from "./deps";
-import { readPreferences, updatePreferences } from "./connection-store";
+import { readOpenAIConnection, readPreferences, updatePreferences } from "./connection-store";
 import type { OpenAIConnection, OpenAIServiceTier } from "./openai-connection-types";
 import { latestModel, listModels, ModelListError } from "./latest-model";
 import { withoutKey } from "./without-key";
@@ -183,24 +183,26 @@ export async function writeOpenAILogFile(input: {
 
 export type OpenAIConnectionConfig = OpenAIConnection & { apiKey?: string };
 
-export function isOpenAIConnectionReady(connection?: OpenAIConnectionConfig) {
-  try {
-    return Boolean(connection?.lastValidatedAt && savedPointer());
-  } catch {
-    return false;
-  }
+/** By the saved record alone. A connection made in the connect dialog is ready once it was saved here. */
+export function isOpenAIConnectionReady(_connection?: OpenAIConnectionConfig | null) {
+  return Boolean(readOpenAIConnection().lastValidatedAt);
 }
 
-/** The connection the calls use. `forceRefresh` reads the key past the cache of the
- *  service that keeps it, so a key another person has just saved counts. */
+export function getOpenAIAPIStatus() {
+  return savedPointer(null)
+    ? { status: "connected" as const, detail: "OpenAI is configured." }
+    : { status: "not_connected" as const, detail: "OpenAI is not connected." };
+}
+
+// Pages can show saved settings even when a call would fail.
 export async function getConfiguredOpenAIConnection(
   connection?: OpenAIConnectionConfig,
-  opts?: { forceRefresh?: boolean },
-) {
+  { requireKey, ...opts }: { forceRefresh?: boolean; requireKey?: boolean } = {},
+): Promise<OpenAIConnectionConfig | null> {
   const direct = connection?.apiKey?.trim();
-  const saved = direct ? null : await readSavedConnection(opts);
+  const saved = direct ? null : await readSavedConnection(opts, requireKey);
   const apiKey = direct || saved?.apiKey;
-  if (!apiKey) return null;
+  if (!apiKey) return saved?.settings ?? null;
   const storedConnection: OpenAIConnection | undefined = direct ? readPreferences() : saved?.settings;
   const resolvedConnection: OpenAIConnectionConfig = {
     // Only a model a person chose. An empty one means the latest model, which
@@ -261,7 +263,7 @@ export async function listAvailableOpenAIModels(input: {
     : await getConfiguredOpenAIConnection({
         projectId: input.projectId,
         organizationId: input.organizationId,
-      });
+      }, { requireKey: true });
 
   if (!resolvedConnection?.apiKey) {
     throw new ModelListError("OpenAI is not connected.");
@@ -353,7 +355,7 @@ export async function callOpenAIResponsesDetailed(input: {
   logLabel?: string;
   reasoningEffort?: "low" | "medium" | "high";
 }) {
-  const resolvedConnection = await getConfiguredOpenAIConnection(input.connection);
+  const resolvedConnection = await getConfiguredOpenAIConnection(input.connection, { requireKey: true });
   const apiKey = resolvedConnection?.apiKey;
 
   if (!apiKey) {
@@ -395,7 +397,7 @@ export async function executeOpenAIResponsesRequest(input: {
   signal?: AbortSignal;
   logLabel?: string;
 }) {
-  const connection = await getConfiguredOpenAIConnection(input.connection);
+  const connection = await getConfiguredOpenAIConnection(input.connection, { requireKey: true });
   return connection?.apiKey
     ? sendResponsesRequest({ ...input, connection: { ...connection, apiKey: connection.apiKey } })
     : null;

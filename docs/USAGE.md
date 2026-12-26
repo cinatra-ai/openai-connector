@@ -41,7 +41,7 @@ Once the extension is active, navigate to **Settings → LLM → OpenAI** (or **
 | Field | Default | Description |
 |---|---|---|
 | Default model | Latest | The model used for all agent runs unless overridden. "Latest" follows the newest Astra model in the list of your key. |
-| Service tier | `default` | Choose `default`, `flex`, or `priority`. |
+| Service tier | `default` | Choose Standard (`default`), Flex, or Priority. Omitting the tier keeps the saved choice. |
 | API logging | Disabled | Write raw request/response JSON to the log directory for debugging. |
 | Prompt caching | Auto | Enabled automatically in development mode. |
 
@@ -116,7 +116,11 @@ The connector follows the Cinatra transport-DI pattern:
 
 ### "OpenAI is not connected"
 
-The API key is missing or was not validated. Go to **Settings → LLM → OpenAI**, re-enter your key, and click **Save**. Check the error message for specifics (invalid key, rate limit, wrong project/org scope).
+There is no saved connection. This also appears if you disconnect after someone else has already removed it.
+
+### "The saved OpenAI key could not be read."
+
+**Connected** reflects the saved record. If Nango cannot return the key, settings and Disconnect remain available. Ordered failover skips OpenAI. Check Nango and save a new key if the stored copy is missing.
 
 ### Validation fails with a rate-limit error
 

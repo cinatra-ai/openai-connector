@@ -57,6 +57,10 @@ let requestKeys: Array<string | null>;
 const capture = vi.fn(async (_channel: string, _entry: unknown): Promise<void> => {});
 /** How OpenAI answers a responses call. */
 let answer: (body: Record<string, unknown>) => Response;
+let surface: {
+  getConfiguredConnection(): Promise<unknown>;
+  getConfiguredAPIKey(): Promise<string | null>;
+};
 let createAdapter: () => Promise<LlmProviderAdapter | null>;
 let uiAction: (id: string, input?: unknown) => Promise<unknown>;
 
@@ -131,6 +135,7 @@ async function startProcess() {
   register({
     capabilities: {
       registerProvider: (capability: string, provider: { impl: Record<string, unknown> }) => {
+        if (capability === "llm-provider-surface") surface = provider.impl as typeof surface;
         if (capability === "llm-provider-adapter") {
           createAdapter = provider.impl.createAdapter as typeof createAdapter;
         }
@@ -429,8 +434,50 @@ describe("the default model of a connection without a chosen model", () => {
     expect([listReads, requestKeys]).toEqual([["Bearer made-up-service-key"], ["Bearer made-up-service-key"]]);
   });
 
+  it.each(["missing", "timeout"])("keeps settings available when the key is unreadable (%s)", async mode => {
+    const api = await import("../index");
+    vi.useRealTimers();
+    vi.useFakeTimers();
+    row = { projectId: "project", defaultModel: "gpt-5.5", serviceTier: "flex", lastValidatedAt: "then" };
+    keys.clear();
+    const reads = vi.spyOn(api.getOpenAIDeps().nango, "getCredentials");
+    if (mode === "timeout") reads.mockImplementation(() => new Promise<never>(() => {}));
+
+    expect(api.getOpenAIAPIStatus()).toEqual({ status: "connected", detail: "OpenAI is configured." });
+    expect(await uiAction("connectionStatus")).toEqual({ connected: true, ready: true });
+    expect(reads).not.toHaveBeenCalled();
+
+    const unreadable = "The saved OpenAI key could not be read.";
+    const checks = Promise.all([
+      api.getConfiguredOpenAIConnection().then(connection => {
+        expect(connection).toStrictEqual(row);
+        expect(api.isOpenAIConnectionReady(connection)).toBe(true);
+      }),
+      expect(surface.getConfiguredConnection()).resolves.toStrictEqual(row),
+      expect(createAdapter()).resolves.toBeNull(),
+      expect(surface.getConfiguredAPIKey()).rejects.toThrow(unreadable),
+      expect(uiAction("listModels")).rejects.toThrow(unreadable),
+      expect(api.listAvailableOpenAIModels({})).rejects.toThrow(unreadable),
+      expect(api.callOpenAIResponsesDetailed({ system: "s", user: "u" })).rejects.toThrow(unreadable),
+      expect(api.executeOpenAIResponsesRequest({ requestBody: {} })).rejects.toThrow(unreadable),
+      expect(uiAction("saveConnection")).resolves.toMatchObject({
+        banner: "error", message: "Unable to save the OpenAI settings. Nothing was changed.",
+      }),
+    ]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await checks;
+    expect(listReads).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+
   it("is not asked for without a key", async () => {
     connectionId = null;
+    const api = await import("../index");
+    expect(api.getOpenAIAPIStatus()).toEqual({ status: "not_connected", detail: "OpenAI is not connected." });
+    expect(await api.getConfiguredOpenAIConnection()).toBeNull();
+    expect(await surface.getConfiguredConnection()).toBeNull();
+    expect(await surface.getConfiguredAPIKey()).toBeNull();
+    await expect(uiAction("connectionStatus")).rejects.toThrow("OpenAI is not connected.");
     expect(await createAdapter()).toBeNull();
     expect(listReads).toEqual([]);
   });
@@ -540,11 +587,11 @@ describe("a save without a new key", () => {
     expect(new Set(listReads)).toEqual(new Set(["Bearer made-up-service-key"]));
   });
 
-  it("is told that the saved key cannot be read, and nothing is saved", async () => {
+  it("reports a settings failure when the service rejects the read", async () => {
     const deps = (await import("../index")).getOpenAIDeps();
     vi.spyOn(deps.nango, "getCredentials").mockRejectedValue(new Error("no such key: made-up-key"));
     expect(await uiAction("saveConnection", { defaultModel: "gpt-6.2-sol" })).toMatchObject({
-      message: "The saved OpenAI key could not be read.",
+      message: "Unable to save the OpenAI settings. Nothing was changed.",
     });
     expect(row.defaultModel).toBe("");
   });
@@ -757,11 +804,9 @@ describe("an error of OpenAI", () => {
     const deps = (await import("../index")).getOpenAIDeps();
     vi.spyOn(deps.nango, "isConfigured").mockReturnValue(true);
     vi.spyOn(deps.nango, "getCredentials").mockRejectedValue(new Error("no such key: made-up-key"));
-    for (const action of ["listModels", "connectionStatus"]) {
-      await expect(uiAction(action)).rejects.toThrow(/^The saved OpenAI key could not be read\.$/);
-    }
+    await expect(uiAction("listModels")).rejects.toThrow(/^The saved OpenAI key could not be read\.$/);
     row = {};
-    const unchecked = "The saved OpenAI key could not be read.";
+    const unchecked = "Unable to save the OpenAI settings. Nothing was changed.";
     expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: unchecked, message: unchecked });
     row = { defaultModel: "" };
     expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: unchecked, message: unchecked });

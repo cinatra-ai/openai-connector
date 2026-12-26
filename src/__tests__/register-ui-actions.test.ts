@@ -22,13 +22,13 @@ const {
   listAvailableOpenAIModelsMock,
   filterSelectableOpenAIModelsMock,
   getConfiguredOpenAIConnectionMock,
-  isOpenAIConnectionReadyMock,
+  getOpenAIAPIStatusMock,
   getDefaultOpenAIServiceTierMock,
 } = vi.hoisted(() => ({
   listAvailableOpenAIModelsMock: vi.fn(async () => ["gpt-5.5", "gpt-5.4-mini", "gpt-5.6"]),
   filterSelectableOpenAIModelsMock: vi.fn((models: string[]) => models.filter((m) => !/mini|nano/i.test(m))),
   getConfiguredOpenAIConnectionMock: vi.fn(async () => ({ apiKey: "sk-x", defaultModel: "gpt-5.6", lastValidatedAt: "2026-06-30T00:00:00.000Z" })),
-  isOpenAIConnectionReadyMock: vi.fn(() => true),
+  getOpenAIAPIStatusMock: vi.fn(() => ({ status: "connected" })),
   getDefaultOpenAIServiceTierMock: vi.fn(() => "default"),
 }));
 
@@ -36,7 +36,7 @@ vi.mock("../index", () => ({
   listAvailableOpenAIModels: listAvailableOpenAIModelsMock,
   filterSelectableOpenAIModels: filterSelectableOpenAIModelsMock,
   getConfiguredOpenAIConnection: getConfiguredOpenAIConnectionMock,
-  isOpenAIConnectionReady: isOpenAIConnectionReadyMock,
+  getOpenAIAPIStatus: getOpenAIAPIStatusMock,
   getDefaultOpenAIServiceTier: getDefaultOpenAIServiceTierMock,
   resolveOpenAIDefaultModel: vi.fn(async (c: { defaultModel?: string }) => c.defaultModel ?? "gpt-6.3-astra"),
 }));
@@ -149,10 +149,9 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
     const ready = makeHarness();
     expect(await ready.get("connectionStatus").handler({})).toEqual({ connected: true, ready: true });
 
-    isOpenAIConnectionReadyMock.mockReturnValue(false);
+    getOpenAIAPIStatusMock.mockReturnValueOnce({ status: "not_connected" });
     const notReady = makeHarness();
     await expect(notReady.get("connectionStatus").handler({})).rejects.toThrow(/not connected/i);
-    isOpenAIConnectionReadyMock.mockReturnValue(true);
   });
 
   it("currentConfig: a DENYING manage gate prevents both persisted reads (fail-closed)", async () => {
@@ -200,17 +199,17 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
     expect(fd.get("serviceTier")).toBe("priority");
   });
 
-  it("leaves blank fields and the declared tier default for the writer to resolve", async () => {
+  it("passes Standard and leaves blank scope fields for the writer", async () => {
     const saveConnection = vi.fn(async (_fd: FormData) => { throw nextRedirect("/configuration/llm"); });
     const { get } = makeHarness({ saveConnection });
     await get("saveConnection").handler({
       apiKey: "",
       projectId: "", // blank → keep persisted
       organizationId: "",
-      serviceTier: "default", // declared default → keep persisted "flex"
+      serviceTier: "default",
     });
     const fd = saveConnection.mock.calls[0][0] as FormData;
-    expect(fd.has("serviceTier")).toBe(false);
+    expect(fd.get("serviceTier")).toBe("default");
     expect(fd.has("defaultModel")).toBe(false);
     expect(fd.has("projectId")).toBe(false);
     expect(fd.has("organizationId")).toBe(false);

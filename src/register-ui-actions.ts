@@ -31,7 +31,7 @@ import {
   filterSelectableOpenAIModels,
   getConfiguredOpenAIConnection,
   getDefaultOpenAIServiceTier,
-  isOpenAIConnectionReady,
+  getOpenAIAPIStatus,
   listAvailableOpenAIModels,
   resolveOpenAIDefaultModel,
 } from "./index";
@@ -103,9 +103,8 @@ function connectionFormData(input: unknown): FormData {
     if (submitted) fd.set(key, submitted);
   }
 
-  // An unpopulated form sends the declared default. Let the writer keep the saved tier.
   const tier = str(input, "serviceTier");
-  if (tier && tier !== "default") fd.set("serviceTier", tier);
+  if (tier) fd.set("serviceTier", tier);
   return fd;
 }
 
@@ -165,7 +164,7 @@ export function registerOpenAIUiActions(
     id: "listModels",
     handler: async (): Promise<{ options: Array<{ value: string; label: string }> }> => {
       await requireManage();
-      const connection = await getConfiguredOpenAIConnection(undefined, { forceRefresh: true });
+      const connection = await getConfiguredOpenAIConnection(undefined, { forceRefresh: true, requireKey: true });
       if (!connection) throw new ModelListError("OpenAI is not connected.");
       // This read also says which model is the latest.
       const models = filterSelectableOpenAIModels(await listAvailableOpenAIModels(connection));
@@ -184,22 +183,11 @@ export function registerOpenAIUiActions(
     },
   });
 
-  // ---- PROBE: connection status for the `status-probe` field (Setup tab) AND
-  //      the `advisory` field (Help tab, cinatra#57). Manage-gated. Resolves
-  //      `{connected:true, ready:true}` only when a validated key resolves;
-  //      throws otherwise. `status-probe` only checks the dispatch's `ok` flag
-  //      (never reads the result body), so the added `ready` key is a pure
-  //      additive widening — it cannot regress that pill. `invokeAction` (the
-  //      shared client-side dispatch wrapper) turns the throw into `{ok:false,
-  //      error}`, which the `advisory` field's renderer maps to its
-  //      `whenNotReady` copy — so the SAME probe drives both surfaces without a
-  //      second registered action.
   ctx.ui.registerAction({
     id: "connectionStatus",
     handler: async (): Promise<{ connected: true; ready: true }> => {
       await requireManage();
-      const connection = await getConfiguredOpenAIConnection(undefined, { forceRefresh: true });
-      if (!isOpenAIConnectionReady(connection ?? undefined)) {
+      if (getOpenAIAPIStatus().status !== "connected") {
         throw new Error("OpenAI is not connected. Save a validated API key first.");
       }
       return { connected: true, ready: true };

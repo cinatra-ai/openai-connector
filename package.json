@@ -118,7 +118,7 @@
           "kind": "status-probe",
           "label": "Connection",
           "actionId": "connectionStatus",
-          "description": "Check that the saved OpenAI API key resolves and has been validated."
+          "description": "Check whether an OpenAI connection is saved."
         },
         {
           "kind": "secret",

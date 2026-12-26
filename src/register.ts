@@ -189,7 +189,7 @@ export function register(ctx: ExtensionHostContext): void {
         getConfiguredOpenAIConnection(
           (connection ?? undefined) as OpenAIConnectionConfig | undefined,
         ),
-      getConfiguredAPIKey: async () => (await getConfiguredOpenAIConnection())?.apiKey ?? null,
+      getConfiguredAPIKey: async () => (await getConfiguredOpenAIConnection(undefined, { requireKey: true }))?.apiKey ?? null,
       listAvailableModels: (input: { projectId?: string; organizationId?: string }) =>
         listAvailableOpenAIModels(input),
       filterVisibleModels: (models: string[]) => filterVisibleOpenAIModels(models),
@@ -239,7 +239,7 @@ export function register(ctx: ExtensionHostContext): void {
       providerId: "openai",
       createAdapter: async () => {
         const connection = await getConfiguredOpenAIConnection();
-        if (!connection) return null;
+        if (!connection?.apiKey) return null;
         // The adapter keeps this model. The host asks for a new adapter for every
         // task, so a newer model counts from the next task on.
         const defaultModel = await resolveOpenAIDefaultModel(connection);

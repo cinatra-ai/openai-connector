@@ -97,7 +97,7 @@ describe("register(ctx) — Stage 2 llm-provider-surface members", () => {
     } as Awaited<ReturnType<typeof getConfiguredOpenAIConnection>>);
     await expect(getConfiguredAPIKey()).resolves.toBe("sk-test-key");
     // The reader resolves the STORED connection — never a caller-passed one.
-    expect(getConfiguredOpenAIConnection).toHaveBeenCalledWith();
+    expect(getConfiguredOpenAIConnection).toHaveBeenCalledWith(undefined, { requireKey: true });
   });
 
   it("getConfiguredAPIKey returns null (host `absent`) when no connection resolves", async () => {

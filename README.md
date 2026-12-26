@@ -2,6 +2,8 @@
 
 Connect OpenAI so every agent in your workspace can run on GPT models. Configure the connection service (Nango) before saving a key. Only Nango stores the key. Every save verifies a new copy in Nango before switching the connection and its settings together. A failed save leaves the current connection in place.
 
+**Connected** means a connection is saved. If Nango cannot return the key, you can still view settings and disconnect. Ordered failover skips OpenAI until the key is available.
+
 ## Works with
 
 - Cinatra AI platform

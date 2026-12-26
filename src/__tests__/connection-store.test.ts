@@ -4,7 +4,7 @@ import { readOpenAIConnection } from "../connection-store";
 import { _resetOpenAIDepsForTests, registerOpenAIConnector, type OpenAINangoCapability } from "../deps";
 import {
   getConfiguredOpenAIConnection as read, getOpenAILoggingSettings,
-  isOpenAIConnectionReady, saveOpenAILoggingSettings,
+  getOpenAIAPIStatus, isOpenAIConnectionReady, saveOpenAILoggingSettings,
 } from "../index";
 import { registerOpenAIUiActions } from "../register-ui-actions";
 
@@ -161,8 +161,11 @@ it.each([true, false])("survives a webhook rewrite after saving with a new key =
 it("uses a dialog key without borrowing scope or a model", async () => {
   const s = setup("dialog");
   await s.check({ apiKey: old.apiKey, projectId: undefined, organizationId: undefined, defaultModel: undefined }, [old.apiKey]);
+  expect(getOpenAIAPIStatus().status).toBe("connected");
+  expect(isOpenAIConnectionReady()).toBe(false);
   expect(await s.save({ ...fresh, apiKey: "" })).toEqual(saved);
   await s.check({ ...fresh, apiKey: old.apiKey }, [old.apiKey], success);
+  expect(isOpenAIConnectionReady()).toBe(true);
 });
 
 for (const name of ["ensure", "import", "read"] as const) {
@@ -249,7 +252,7 @@ it("leaves unreferenced keys alone when disconnected", async () => {
   const s = setup("empty");
   s.copies.set("provider/workspace", { providerConfigKey: "provider", connectionId: "workspace", apiKey: old.apiKey });
   s.modes.delete = "reject";
-  expect(await s.clear()).toEqual(cleared);
+  expect(await s.clear()).toEqual(failure("OpenAI is not connected."));
   await s.check(null, [old.apiKey]);
 });
 
@@ -272,7 +275,7 @@ it.each(["saved", "empty"] as const)("disconnect invalidates a stalled save star
   s.modes.import = "late";
   const result = s.save(fresh);
   await vi.advanceTimersByTimeAsync(0);
-  expect(await s.clear()).toEqual(cleared);
+  expect(await s.clear()).toEqual(initial === "empty" ? failure("OpenAI is not connected.") : cleared);
   await s.check(null, []);
   s.resume();
   expect(await result).toEqual(failure(removed));
@@ -316,9 +319,9 @@ it("retries a read whose copy disappeared during publication", async () => {
 it("times out an unreadable key without changing the connection", async () => {
   const s = setup();
   s.modes.read = "never";
-  const result = expect(read()).rejects.toThrow(unreadable);
+  const result = read();
   await vi.advanceTimersByTimeAsync(5_000);
-  await result;
+  expect(await result).toEqual(s.pointer()?.metadata);
   await s.check(old, [old.apiKey]);
 });
 
@@ -330,7 +333,8 @@ it("ignores malformed metadata and tolerates a missing extension on settings pag
   expect(await s.current()).toEqual({ defaultModel: "latest", serviceTier: "default" });
   expect(getOpenAILoggingSettings().enabled).toBe(false);
   expect(isOpenAIConnectionReady({ lastValidatedAt: "then" })).toBe(false);
-  await expect(read()).rejects.toThrow(unreadable);
+  expect(await read()).toBeNull();
+  await expect(read(undefined, { requireKey: true })).rejects.toThrow(unreadable);
 });
 
 it("queues a disconnect behind a local publication and removes the published copy", async () => {
@@ -367,7 +371,7 @@ it("stops after three failed reads even if a fourth pointer would work", async (
     connectionId, providerConfigKey: "other",
   }));
   s.nango.getPrimarySavedConnection = () => pointers.shift() ?? s.pointer();
-  await expect(read()).rejects.toThrow(unreadable);
+  await expect(read(undefined, { requireKey: true })).rejects.toThrow(unreadable);
   await s.check(old, [old.apiKey]);
 });
 
@@ -392,9 +396,26 @@ it("leaves setup untouched without a configured service", async () => {
 it("keeps the scope, model and tier from the starting pointer on a blank form", async () => {
   const s = setup();
   s.pointer()!.metadata!.serviceTier = "flex";
-  expect(await s.save({ projectId: " ", organizationId: "", serviceTier: "default" })).toEqual(saved);
+  expect(await s.save({ projectId: " ", organizationId: "" })).toEqual(saved);
   expect(await read()).toMatchObject({ serviceTier: "flex" });
   await s.check(old, [old.apiKey], success);
+});
+
+it.each(["flex", "priority"])("switches from %s to Standard", async tier => {
+  const s = setup();
+  s.pointer()!.metadata!.serviceTier = tier;
+  expect(await s.save({ serviceTier: "default" })).toEqual(saved);
+  expect((await read())?.serviceTier).toBe("default");
+});
+
+it.each(["ensure", "import", "read"] as const)("reports a settings failure at %s without a new key", async step => {
+  const s = setup();
+  if (step === "read") {
+    vi.spyOn(s.nango, "getCredentials").mockResolvedValueOnce(old.apiKey);
+  }
+  s.modes[step] = "reject";
+  expect(await s.save({ serviceTier: "priority" })).toEqual(failure(notSaved));
+  await s.check(old, [old.apiKey]);
 });
 
 it("does not echo a key pasted into a model field", async () => {

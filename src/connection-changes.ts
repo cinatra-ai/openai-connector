@@ -39,11 +39,12 @@ function keyOf(value: unknown) {
   return typeof key === "string" && key.trim() ? key : null;
 }
 
-export function savedPointer() {
+export function savedPointer(failure: string | null = unreadable) {
   try {
     return getOpenAIDeps().nango.getPrimarySavedConnection("openai");
   } catch {
-    throw new ConnectionChangeError(unreadable);
+    if (failure === null) return null;
+    throw new ConnectionChangeError(failure);
   }
 }
 
@@ -58,25 +59,29 @@ async function readKey(pointer: Pointer, opts?: { forceRefresh?: boolean }) {
   }
 }
 
-export async function readSavedConnection(opts?: { forceRefresh?: boolean }) {
-  let pointer = savedPointer();
+export async function readSavedConnection(opts?: { forceRefresh?: boolean }, requireKey = false) {
+  const failure = requireKey ? unreadable : null;
+  let pointer = savedPointer(failure);
+  if (!pointer) return null;
   for (let round = 0; round < 3; round++) {
-    if (!pointer) return null;
     const apiKey = await readKey(pointer, opts);
     if (apiKey) return { settings: settingsOf(pointer.metadata), apiKey };
-    const current = savedPointer();
-    if (!current || current.connectionId === pointer.connectionId) break;
+    const current = savedPointer(failure);
+    if (!current) return null;
+    if (current.connectionId === pointer.connectionId) break;
     pointer = current;
   }
-  throw new ConnectionChangeError(unreadable);
+  if (requireKey) throw new ConnectionChangeError(unreadable);
+  return { settings: settingsOf(pointer.metadata), apiKey: undefined };
 }
 
 export async function startSave(typed?: string) {
   const disconnects = changes.disconnects;
-  const previous = savedPointer();
+  const previous = savedPointer(typed ? unreadable : notSaved);
   const apiKey = typed || (previous && await readKey(previous, { forceRefresh: true }));
-  if (!apiKey) throw new ConnectionChangeError(previous ? unreadable : "OpenAI is not connected.");
-  return { disconnects, previous, apiKey, settings: settingsOf(previous?.metadata) };
+  if (!apiKey) throw new ConnectionChangeError(previous ? notSaved : "OpenAI is not connected.");
+  const serviceFailure = typed ? notTaken : notSaved;
+  return { disconnects, previous, apiKey, serviceFailure, settings: settingsOf(previous?.metadata) };
 }
 
 async function deleteCopy({ providerConfigKey, connectionId }: Pointer) {
@@ -125,20 +130,20 @@ export async function saveSettings(
 
   try {
     record = { providerConfigKey: nango.providerConfigKeys.openai, connectionId, metadata };
-    if (!await within(verify(), 30_000)) throw new ConnectionChangeError(notTaken);
+    if (!await within(verify(), 30_000)) throw new ConnectionChangeError(start.serviceFailure);
   } catch {
     discard();
-    throw new ConnectionChangeError(notTaken);
+    throw new ConnectionChangeError(start.serviceFailure);
   }
 
   await queueChange(async () => {
     if (changes.disconnects !== start.disconnects) throw new ConnectionChangeError(removed);
-    if (Date.now() >= deadline) throw new ConnectionChangeError(notTaken);
-    if (savedPointer()?.connectionId !== previous?.connectionId) throw new ConnectionChangeError(changed);
+    if (Date.now() >= deadline) throw new ConnectionChangeError(start.serviceFailure);
+    if (savedPointer(notSaved)?.connectionId !== previous?.connectionId) throw new ConnectionChangeError(changed);
     try {
       await nango.saveConnectionRecord("openai", record, { multiple: false });
     } catch {
-      if (savedPointer()?.connectionId !== connectionId) throw new ConnectionChangeError(notSaved);
+      if (savedPointer(notSaved)?.connectionId !== connectionId) throw new ConnectionChangeError(notSaved);
     }
   }).catch(error => {
     discard();
@@ -163,6 +168,7 @@ export async function disconnect() {
     const failed = new ConnectionChangeError("The OpenAI connection could not be removed. Try again.");
     try {
       const pointer = savedPointer();
+      if (!pointer) return null;
       // The host can report an error after the record is gone.
       await nango.clearConnectionRecords("openai").catch(() => {
         if (savedPointer()) throw failed;
@@ -172,7 +178,8 @@ export async function disconnect() {
       throw failed;
     }
   });
-  if (previous && !await deleteCopy(previous)) {
+  if (!previous) throw new ConnectionChangeError("OpenAI is not connected.");
+  if (!await deleteCopy(previous)) {
     throw new ConnectionChangeError("OpenAI is disconnected here. The copy of the key at the connection service may still exist.");
   }
 }
