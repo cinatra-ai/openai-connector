@@ -70,10 +70,6 @@ type HostConnectorConfigShape = {
   read<T>(connectorId: string, fallback: T): T;
   write(connectorId: string, value: unknown): void;
 };
-type HostSecretsCodecShape = {
-  encryptSecret: OpenAIConnectorDeps["encryptSecret"];
-  decryptSecret: OpenAIConnectorDeps["decryptSecret"];
-};
 type HostRuntimeModeShape = { isDevelopment(): boolean };
 type HostNotificationsShape = { create: OpenAIConnectorDeps["createNotification"] };
 
@@ -109,7 +105,6 @@ function nangoSystem(ctx: ExtensionHostContext): NangoSystemSurface {
  * resolution (probe-safe). */
 function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
   const config = () => hostService<HostConnectorConfigShape>(ctx, "@cinatra-ai/host:connector-config");
-  const codec = () => hostService<HostSecretsCodecShape>(ctx, "@cinatra-ai/host:secrets-codec");
   const runtimeMode = () => hostService<HostRuntimeModeShape>(ctx, "@cinatra-ai/host:runtime-mode");
   const notifications = () => hostService<HostNotificationsShape>(ctx, "@cinatra-ai/host:notifications");
   const nango = () => nangoSystem(ctx);
@@ -117,8 +112,6 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
     readConnectorConfigFromDatabase: <T,>(connectorId: string, fallback: T): T =>
       config().read(connectorId, fallback),
     writeConnectorConfigToDatabase: (connectorId, value) => config().write(connectorId, value),
-    encryptSecret: (plaintext, aad) => codec().encryptSecret(plaintext, aad),
-    decryptSecret: (secret, aad) => codec().decryptSecret(secret, aad),
     isAppDevelopmentMode: () => runtimeMode().isDevelopment(),
     createNotification: (input) => notifications().create(input),
     // Host-owned capture (cinatra#981) — `ctx.logger.capture`/`captureDirectory`
@@ -206,7 +199,7 @@ export function register(ctx: ExtensionHostContext): void {
       // fingerprint treats a surface WITHOUT this member as `unreadable`, not
       // "no key" — so its absence forced the fail-closed reopened-key flow on
       // every committed OpenAI setup. `getConfiguredOpenAIConnection()` already
-      // resolves nango-first then stored-key and returns null unless a
+      // reads the saved key from Nango and returns null unless a
       // non-empty key exists, so this maps cleanly onto the host's
       // readable/absent split (mirrors the anthropic connector's reader).
       getConfiguredAPIKey: async () => (await getConfiguredOpenAIConnection())?.apiKey ?? null,

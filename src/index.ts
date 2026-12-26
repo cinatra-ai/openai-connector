@@ -210,9 +210,7 @@ export async function getConfiguredOpenAIConnection(
   const directApiKey =
     typeof connection?.apiKey === "string" && connection.apiKey.trim().length > 0
       ? connection.apiKey.trim()
-      : typeof storedConnection?.apiKey === "string" && storedConnection.apiKey.trim().length > 0
-        ? storedConnection.apiKey.trim()
-        : null;
+      : null;
   const resolvedConnection: OpenAIConnectionConfig = {
     // Only a model a person chose. An empty one means the latest model, which
     // `resolveOpenAIDefaultModel` finds when a call needs it.
@@ -302,7 +300,7 @@ export async function syncOpenAIConnectionToNango(input: {
 }) {
   const { nango } = getOpenAIDeps();
   if (!nango.isConfigured()) {
-    return;
+    throw new Error("Configure the connection service first so OpenAI API requests can authenticate.");
   }
 
   const providerConfigKey = nango.providerConfigKeys.openai;

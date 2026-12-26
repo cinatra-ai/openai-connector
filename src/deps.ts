@@ -1,7 +1,5 @@
-// The connector owns the connection row. The host provides storage and key sealing.
+// The connector owns the connection row. The host provides storage.
 // Separate server bundles share the registered services through a global symbol.
-
-export type SealedSecret = { ciphertext: string; iv: string };
 
 /**
  * Structural shape of the Nango connection-storage surface the openai connector
@@ -10,11 +8,6 @@ export type SealedSecret = { ciphertext: string; iv: string };
  * impls at boot. Keys are literal-scoped to this connector's slug so an invalid
  * key can't compile here. Returns stay permissive (`unknown`); the connector reads
  * credentials defensively at the call site.
- *
- * Differs from gemini's capability in two ways: (1) `importConnection` accepts an
- * optional `connectorKey` + `metadata` (openai PASSES `connectorKey:"openai"` and
- * metadata; gemini omits both); (2) it exposes two render-helpers — `getStatus`
- * and `getFrontendConfig` — that the openai settings page reads.
  */
 export interface OpenAINangoCapability {
   /** True when the workspace has Nango configured (credentials present). */
@@ -81,8 +74,6 @@ export interface OpenAIConnectorDeps {
   // connector_config (raw connectorId key)
   readConnectorConfigFromDatabase: <T>(connectorId: string, fallback: T) => T;
   writeConnectorConfigToDatabase: (connectorId: string, value: unknown) => void;
-  encryptSecret: (plaintext: string, aad?: string) => SealedSecret;
-  decryptSecret: (secret: SealedSecret, aad?: string) => string;
   // misc host singletons
   isAppDevelopmentMode: () => boolean;
   createNotification: (input: {

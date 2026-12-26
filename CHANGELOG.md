@@ -6,14 +6,14 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
-- Changed: The OpenAI connector now stores its own connection settings and encrypted API key. If you saved a key before this change, enter it once more.
+- Changed: The OpenAI connector now stores API keys only in the connection service. If your key was saved only in the connector settings, enter it again.
 - Changed: a connection without a chosen model uses the newest Astra model in OpenAI's own model list (`gpt-<version>-astra`; no preview or dated variant) for a call that names none. Each process reads the list with its first call and then once a day, and stores nothing. When the list cannot be read or holds no such model, the last answer for the same key in this process stays, and without one the declared default, now `gpt-6.3-astra`. A saved model stays a choice.
 - Changed: a call is sent with the effort its caller names, else `medium`. A model that does not take that effort gets none.
 - Changed: a caller's output limit means the answer. A model that thinks gets 25,000 tokens more for the thinking, up to its own maximum of 128,000. A call whose caller names no limit is sent without one.
 - Changed: an answer that was cut off is reported: `status` and `incompleteReason` carry what OpenAI says, a stream ends with an error, and no tool call of such an answer runs.
 - Added: the select for the default model on the setup page offers "Latest" with the model it stands for. A saved choice comes first, and "Latest" ends it.
 - Changed: a save that does not change the model keeps the saved choice, also when the key does not list it. A new choice the key does not list is refused, and nothing is saved.
-- Fixed: a save without a new key checks the model with the key the calls use. The connection service can hold another one than the stored row.
+- Fixed: a save without a new key checks the model with the key the calls use.
 - Fixed: a save is refused when the key, the project or the organization was changed while it ran. A blank project or organization keeps the saved one, and the key is checked for that one.
 - Changed: an error on the setup page is shown with our own sentence.
 - Fixed: the setup page reads the saved key fresh, never a cached one. So the models on offer and the check of a save belong to a key another person has just saved, and a save is refused when the key changes meanwhile.
