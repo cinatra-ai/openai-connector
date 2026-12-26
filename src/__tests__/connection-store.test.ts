@@ -46,6 +46,7 @@ function activate(development = false, nango: object = { isNangoConfigured: () =
     "nango-system": nango,
   };
   let save!: (input: unknown) => Promise<unknown>;
+  let clear!: typeof save;
   let surface!: { getConfiguredAPIKey(): Promise<string | null> };
   register({
     capabilities: {
@@ -58,10 +59,11 @@ function activate(development = false, nango: object = { isNangoConfigured: () =
     ui: {
       registerAction(action: { id: string; handler: typeof save }) {
         if (action.id === "saveConnection") save = action.handler;
+        if (action.id === "clearConnection") clear = action.handler;
       },
     },
   } as never);
-  return { rows, write, notify, capture, keys, encryptSecret, decryptSecret, save, surface };
+  return { rows, write, notify, capture, keys, encryptSecret, decryptSecret, save, clear, surface };
 }
 
 afterEach(() => {
@@ -96,7 +98,7 @@ function rotation() {
     }),
     saveNangoConnectionRecord: vi.fn(async () => {}),
     clearNangoConnectionRecords: vi.fn(async () => {}),
-    deleteNangoConnection: vi.fn(async () => {}),
+    deleteNangoConnection: vi.fn(async () => { serviceKey = ""; }),
   };
   const host = activate(false, nango);
   host.keys.set("1", serviceKey);
@@ -106,9 +108,95 @@ function rotation() {
   };
   host.rows.set("openai", oldRow);
   vi.stubGlobal("fetch", async () => Response.json({ data: [{ id: "gpt-5.5" }] }));
-  const save = () => host.save({ apiKey: newKey, projectId: "new-project" });
+  const save = (apiKey = newKey, projectId = "new-project") => host.save({ apiKey, projectId });
   return { ...host, save, nango, oldBytes: JSON.stringify(oldRow) };
 }
+
+async function heldRotation() {
+  const host = rotation();
+  let signalRead!: () => void;
+  let release!: () => void;
+  const reading = new Promise<void>(resolve => { signalRead = resolve; });
+  const released = new Promise<void>(resolve => { release = resolve; });
+  // Hold the read after verification, before the row is written.
+  host.nango.saveNangoConnectionRecord.mockImplementationOnce(async () => {
+    host.nango.getNangoCredentials.mockImplementationOnce(async () => {
+      signalRead();
+      await released;
+      return { apiKey: newKey };
+    });
+  });
+  const first = host.save();
+  await reading;
+  return { ...host, first, release };
+}
+
+it("refuses a competing rotation and keeps the service key and row together", async () => {
+  const { first, release, save, nango } = await heldRotation();
+  const second = save("other-key", "other-project");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  release();
+  const [a, b] = await Promise.all([first, second]);
+
+  expect(a).toEqual({ banner: "saved" });
+  expect(await nango.getNangoCredentials()).toEqual({ apiKey: newKey });
+  expect(readOpenAIConnection()).toMatchObject({ apiKey: newKey, projectId: "new-project" });
+  expect(b).toMatchObject({ banner: "error", error: expect.stringMatching(/changed meanwhile/) });
+});
+
+it("allows the next save after sealing fails", async () => {
+  const { save, encryptSecret } = rotation();
+  encryptSecret.mockImplementationOnce(() => { throw new Error("Cannot seal"); });
+  const [a, b] = await Promise.all([save(), save("other-key", "other-project")]);
+  expect(a).toMatchObject({ banner: "error", error: expect.stringMatching(/could not be stored/) });
+  expect(b).toEqual({ banner: "saved" });
+  expect(readOpenAIConnection()).toMatchObject({ apiKey: "other-key", projectId: "other-project" });
+});
+
+it("disconnects after a pending rotation", async () => {
+  const { first, release, clear, nango, rows } = await heldRotation();
+  const disconnect = clear({});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  release();
+  expect(await Promise.all([first, disconnect])).toEqual([{ banner: "saved" }, { banner: "cleared" }]);
+  expect(await nango.getNangoCredentials()).toEqual({ apiKey: "" });
+  expect(rows.get("openai")).not.toHaveProperty("apiKey");
+});
+
+it("drops a timed out save and keeps later changes behind the running save", async () => {
+  vi.useFakeTimers();
+  try {
+    const { first, release, save, clear, write, nango } = await heldRotation();
+    // The same key and project would pass the replacement check even after the first save.
+    let outcome: unknown;
+    const second = save().then(result => { outcome = result; });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(29_999);
+    const beforeLimit = outcome;
+    await vi.advanceTimersByTimeAsync(2);
+    const afterLimit = outcome;
+    const disconnect = clear({});
+    await vi.advanceTimersByTimeAsync(0);
+    const writesWhileHeld = write.mock.calls.length;
+    release();
+    const [a, , c] = await Promise.all([first, second, disconnect]);
+
+    expect(a).toEqual({ banner: "saved" });
+    expect(beforeLimit).toBeUndefined();
+    expect(afterLimit).toMatchObject({
+      banner: "error",
+      error: "Another change to the OpenAI connection is still running. Nothing was changed. Try again.",
+    });
+    expect(c).toEqual({ banner: "cleared" });
+    expect(writesWhileHeld).toBe(0);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
+    expect(readOpenAIConnection()?.apiKey).toBeUndefined();
+    expect(await save()).toEqual({ banner: "saved" });
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("refuses a rotation before contacting the service if sealing fails", async () => {
   const { save, rows, write, oldBytes, encryptSecret, nango, notify, capture } = rotation();
