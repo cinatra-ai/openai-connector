@@ -14,13 +14,11 @@
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getOpenAIDeps } from "./deps";
-import { readOpenAIConnection, updateOpenAIConnection } from "./connection-store";
-import { connectionChanges, ConnectionChangeError, disconnect, savedPointer, saveSettings } from "./connection-changes";
+import { ConnectionChangeError, disconnect, startSave, saveSettings } from "./connection-changes";
 import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
   getDefaultOpenAIServiceTier,
-  getConfiguredOpenAIConnection,
   listAvailableOpenAIModels,
 } from "./index";
 
@@ -53,20 +51,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const errorRedirectTo = redirectTo.startsWith("/setup") ? "/setup/ai?" : "/configuration/llm?modal=openai&";
 
     const { nango } = getOpenAIDeps();
-    const changes = connectionChanges();
-    const start = changes.disconnects;
-    const existing = readOpenAIConnection();
-    const defaultServiceTier = getDefaultOpenAIServiceTier();
     const apiKey = parsed.apiKey?.trim();
-    // The project and the organization the save ends with: the store keeps the
-    // saved one when none is given, so the list is read for that one as well.
-    const projectId = parsed.projectId || existing?.projectId || undefined;
-    const organizationId = parsed.organizationId || existing?.organizationId || undefined;
-    // The model a person changed with this save: "" for "Latest", undefined when the
-    // form names none or the saved one.
-    const submittedModel = parsed.defaultModel === LATEST_MODEL_OPTION ? "" : parsed.defaultModel || undefined;
-    const newModel = submittedModel === (existing?.defaultModel ?? "") ? undefined : submittedModel;
-
     const fail = (message: string): never => redirect(`${errorRedirectTo}error=${encodeURIComponent(message)}`);
     if (apiKey) {
       let configured = false;
@@ -77,76 +62,38 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
       }
       if (!configured) fail("Configure the connection service first so OpenAI API requests can authenticate.");
     }
-    const savedKey = async () => (await getConfiguredOpenAIConnection(undefined, { forceRefresh: true }))?.apiKey;
-    // A replacement must work even when the previous key cannot be read.
-    const identity = () => {
-      const pointer = savedPointer();
-      return JSON.stringify([changes.version, !!changes.replacing, pointer?.providerConfigKey, pointer?.connectionId]);
-    };
-    const scope = (project?: string, organization?: string) => JSON.stringify([project || "", organization || ""]);
-    let original: string | undefined;
-    const refuseWhenReplaced = async () => {
-      const key = apiKey ? undefined : await savedKey();
-      const row = readOpenAIConnection();
-      const current = scope(row?.projectId, row?.organizationId);
-      const unchanged = apiKey ? identity() === original : key === keyAtStart;
-      if (unchanged && current === scope(existing?.projectId, existing?.organizationId)) return;
-      if (current === scope(projectId, organizationId)) {
-        const currentKey = apiKey ? await savedKey() : key;
-        if (currentKey === (apiKey || keyAtStart)) return;
+    let warning: string;
+    try {
+      const start = await startSave(apiKey);
+      const existing = start.settings;
+      const projectId = parsed.projectId?.trim() || existing.projectId || "";
+      const organizationId = parsed.organizationId?.trim() || existing.organizationId || "";
+      const defaultModel = parsed.defaultModel === LATEST_MODEL_OPTION
+        ? "" : parsed.defaultModel || existing.defaultModel || "";
+      const availableModels = await listAvailableOpenAIModels({
+        apiKey: start.apiKey, projectId, organizationId,
+      });
+      if ([projectId, organizationId, defaultModel, ...availableModels].some(value => value.includes(start.apiKey.trim()))) {
+        throw new ModelListError("Unable to validate the OpenAI API connection.");
       }
-      throw new ConnectionChangeError(
-        "Nothing was saved: the OpenAI key, project or organization was changed meanwhile. Reload the page and save again.",
-      );
-    };
-
-    // Validate with OpenAI before importing or writing the key.
-    let availableModels: string[];
-    let keyAtStart: string | undefined;
-
-    try {
-      if (apiKey) original = identity();
-      else keyAtStart = await savedKey();
-      if (!apiKey && !keyAtStart) throw new ModelListError("OpenAI is not connected.");
-      availableModels = await listAvailableOpenAIModels({
-        apiKey: apiKey || keyAtStart,
-        projectId,
-        organizationId,
-      });
+      if (defaultModel && defaultModel !== existing.defaultModel && !availableModels.includes(defaultModel)) {
+        throw new ModelListError(`Nothing was saved: this OpenAI key does not list the model "${defaultModel}". Choose another default model.`);
+      }
+      const caching = parsed.promptCachingEnabled;
+      warning = await saveSettings(start, {
+        projectId, organizationId, defaultModel,
+        serviceTier: parsed.serviceTier ?? existing.serviceTier ?? getDefaultOpenAIServiceTier(),
+        availableModels,
+        lastValidatedAt: new Date().toISOString(),
+      }, caching === undefined ? undefined : caching === "on" || caching === "true");
     } catch (error) {
-      // Our own words only: another text can quote the key, and an address is kept in logs.
-      const message = error instanceof ModelListError || error instanceof ConnectionChangeError
+      return fail(error instanceof ModelListError || error instanceof ConnectionChangeError
         ? error.message
-        : "Unable to validate the OpenAI API connection.";
-      redirect(`${errorRedirectTo}error=${encodeURIComponent(message)}`);
-    }
-
-    if (newModel && !availableModels.includes(newModel)) {
-      fail(`Nothing was saved: this OpenAI key does not list the model "${newModel}". Choose another default model.`);
-    }
-
-    try {
-      await saveSettings(start, apiKey, refuseWhenReplaced, () => {
-        updateOpenAIConnection({
-          projectId,
-          organizationId,
-          serviceTier: parsed.serviceTier || defaultServiceTier,
-          // Empty means the latest model. A save that does not change the model writes the
-          // one stored now, so it never ends a choice, also one made while it ran.
-          defaultModel: newModel ?? readOpenAIConnection()?.defaultModel ?? "",
-          availableModels,
-          promptCachingEnabled: parsed.promptCachingEnabled !== undefined
-            ? parsed.promptCachingEnabled === "on" || parsed.promptCachingEnabled === "true"
-            : undefined,
-        });
-      });
-    } catch (error) {
-      if (error instanceof ConnectionChangeError) fail(error.message);
-      throw error;
+        : "Unable to validate the OpenAI API connection.");
     }
     await getOpenAIDeps().createNotification({
       title: "OpenAI connected",
-      body: "OpenAI API was successfully connected.",
+      body: "OpenAI API was successfully connected." + warning,
       kind: "success",
       href: "/configuration/llm",
     });

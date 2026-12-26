@@ -24,11 +24,7 @@
 // This module ships NO server actions and NO React; it is JSON-in/JSON-out. The
 // two connection writes REUSE the exact `actions-core` bodies (validation +
 // model-list + Nango + notification) via a JSON→FormData adapter, translating
-// their `redirect()` (a NEXT_REDIRECT throw) into a `{ banner }` result so the
-// schema-config form's banner field can render it. The write path applies
-// NO-LOSS merge semantics against the PERSISTED baseline (see DECLARED_DEFAULTS)
-// so a save-unchanged from an un-prepopulated form cannot clobber stored config
-// (idempotent save).
+// their `redirect()` (a NEXT_REDIRECT throw) into a `{ banner }` result for the form.
 
 import type { ExtensionHostContext } from "@cinatra-ai/sdk-extensions";
 import {
@@ -85,38 +81,6 @@ function errorMessageFromLocation(location: string): string | null {
   }
 }
 
-// ---------------------------------------------------------------------------
-// NO-LOSS WRITE SEMANTICS (codex-converged, cinatra#782).
-//
-// The host does NOT yet thread `initialValues` into the schema-config form (a
-// tracked HOST follow-up). So an un-prepopulated form renders every text/select/
-// boolean/number/free-list field at its DECLARED DEFAULT and submits ALL of them
-// on save. Naively forwarding those would CLOBBER the persisted LLM connection +
-// the sandboxed-shell SECURITY policy with defaults (data loss / policy
-// weakening) on a save-unchanged. This is unacceptable for the central LLM
-// connector.
-//
-// The connector therefore applies CONSERVATIVE AMBIGUITY HANDLING against the
-// PERSISTED baseline — a submitted value is treated as "keep persisted" whenever
-// it is indistinguishable from the un-prepopulated default:
-//   - absent field                    → keep persisted
-//   - empty text/secret               → keep persisted
-//   - select == the DECLARED DEFAULT  → keep persisted (when the persisted
-//                                        value differs)
-//   - any value that DIFFERS from the declared default/blank → the user's
-//                                        explicit intent → apply
-// This is no-loss safe with OR without the host `initialValues` thread. Its only
-// cost: "reset to default" is not expressible from schema-config until the host
-// threads initialValues (the follow-up) — an acceptable, documented trade for
-// the central LLM piece.
-
-/** The schema-declared defaults (mirror package.json cinatra.configSchema). A
- *  submitted value equal to its declared default is ambiguous with an
- *  un-prepopulated render, so it is treated as "keep persisted". */
-const DECLARED_DEFAULTS = {
-  serviceTier: "default",
-} as const;
-
 /** Read a string field from a JSON input object (fail-soft). */
 function str(input: unknown, key: string): string | undefined {
   if (!input || typeof input !== "object") return undefined;
@@ -126,18 +90,12 @@ function str(input: unknown, key: string): string | undefined {
   return undefined;
 }
 
-/**
- * Build a FormData for the `actions-core` connection writer from JSON, applying
- * the no-loss merge against the PERSISTED connection. The apiKey is forwarded
- * ONLY when non-empty (write-only secret — empty keeps the saved key).
- * projectId/organizationId/defaultModel: empty is left out, and the writer keeps the
- * one it finds saved itself. serviceTier: a submitted DECLARED DEFAULT while persisted
- * differs keeps persisted. "Latest" is a choice like every model.
- */
-function connectionFormData(input: unknown, persisted: OpenAIConnectionSnapshot): FormData {
+function connectionFormData(input: unknown): FormData {
   const fd = new FormData();
   const apiKey = str(input, "apiKey")?.trim();
   if (apiKey) fd.set("apiKey", apiKey);
+  const caching = str(input, "promptCachingEnabled");
+  if (caching !== undefined) fd.set("promptCachingEnabled", caching);
 
   // Empty keeps persisted (clearing the text scoping needs host initialValues).
   for (const key of ["projectId", "organizationId", "defaultModel"] as const) {
@@ -145,22 +103,11 @@ function connectionFormData(input: unknown, persisted: OpenAIConnectionSnapshot)
     if (submitted) fd.set(key, submitted);
   }
 
-  // serviceTier: keep persisted when the submission is the declared default and
-  // persisted differs.
-  const submittedTier = str(input, "serviceTier");
-  const tier =
-    submittedTier === undefined || (submittedTier === DECLARED_DEFAULTS.serviceTier && persisted.serviceTier && persisted.serviceTier !== submittedTier)
-      ? persisted.serviceTier
-      : submittedTier;
-  if (tier !== undefined) fd.set("serviceTier", tier);
-
+  // An unpopulated form sends the declared default. Let the writer keep the saved tier.
+  const tier = str(input, "serviceTier");
+  if (tier && tier !== "default") fd.set("serviceTier", tier);
   return fd;
 }
-
-/** The persisted connection fields the no-loss connection merge reads. */
-type OpenAIConnectionSnapshot = {
-  serviceTier?: string;
-};
 
 const WRITE_FAILED = "Unable to save the OpenAI settings.";
 
@@ -223,7 +170,7 @@ export function registerOpenAIUiActions(
       // This read also says which model is the latest.
       const models = filterSelectableOpenAIModels(await listAvailableOpenAIModels(connection));
       const latest = await resolveOpenAIDefaultModel({ ...connection, defaultModel: undefined });
-      const chosen = readOpenAIConnection()?.defaultModel;
+      const chosen = connection.defaultModel;
       const option = (model: string) => ({ value: model, label: model });
       // The form selects the first option when it could not load the saved values, so a
       // saved choice comes first: a save of another field then keeps it.
@@ -281,21 +228,11 @@ export function registerOpenAIUiActions(
     },
   });
 
-  // ---- WRITE: save the connection. Manage-gated here AND in the reused body.
-  //      Reuses `actions-core.saveConnection` (validation + live model-list
-  //      validation + Nango sync + notification), translating its redirect into
-  //      a banner. NO-LOSS: the FormData is merged against the PERSISTED
-  //      connection so an un-prepopulated (declared-default) submit re-submits
-  //      the stored values instead of clobbering them (see connectionFormData).
-  //      An empty apiKey keeps the saved key (write-only contract).
   ctx.ui.registerAction({
     id: "saveConnection",
     handler: async (input: unknown): Promise<BannerResult> => {
       await requireManage();
-      const snapshot: OpenAIConnectionSnapshot = {
-        serviceTier: readOpenAIConnection()?.serviceTier,
-      };
-      return runWrite(() => actions.saveConnection(connectionFormData(input, snapshot)), "saved");
+      return runWrite(() => actions.saveConnection(connectionFormData(input)), "saved");
     },
   });
 

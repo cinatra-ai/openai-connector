@@ -27,7 +27,7 @@ const {
 } = vi.hoisted(() => ({
   listAvailableOpenAIModelsMock: vi.fn(async () => ["gpt-5.5", "gpt-5.4-mini", "gpt-5.6"]),
   filterSelectableOpenAIModelsMock: vi.fn((models: string[]) => models.filter((m) => !/mini|nano/i.test(m))),
-  getConfiguredOpenAIConnectionMock: vi.fn(async () => ({ apiKey: "sk-x", lastValidatedAt: "2026-06-30T00:00:00.000Z" })),
+  getConfiguredOpenAIConnectionMock: vi.fn(async () => ({ apiKey: "sk-x", defaultModel: "gpt-5.6", lastValidatedAt: "2026-06-30T00:00:00.000Z" })),
   isOpenAIConnectionReadyMock: vi.fn(() => true),
   getDefaultOpenAIServiceTierMock: vi.fn(() => "default"),
 }));
@@ -200,11 +200,7 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
     expect(fd.get("serviceTier")).toBe("priority");
   });
 
-  it("NO-LOSS saveConnection: a DECLARED-DEFAULT submit (un-prepopulated form) re-submits the PERSISTED values", async () => {
-    // Persisted (from the deps mock): serviceTier "flex", defaultModel "gpt-5.6",
-    // projectId "proj_1". An un-prepopulated form submits declared defaults +
-    // blanks. The merge re-submits the persisted tier and leaves the blanks out, so the
-    // writer keeps what it finds saved.
+  it("leaves blank fields and the declared tier default for the writer to resolve", async () => {
     const saveConnection = vi.fn(async (_fd: FormData) => { throw nextRedirect("/configuration/llm"); });
     const { get } = makeHarness({ saveConnection });
     await get("saveConnection").handler({
@@ -214,7 +210,7 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
       serviceTier: "default", // declared default → keep persisted "flex"
     });
     const fd = saveConnection.mock.calls[0][0] as FormData;
-    expect(fd.get("serviceTier")).toBe("flex"); // NOT reset to default
+    expect(fd.has("serviceTier")).toBe(false);
     expect(fd.has("defaultModel")).toBe(false);
     expect(fd.has("projectId")).toBe(false);
     expect(fd.has("organizationId")).toBe(false);

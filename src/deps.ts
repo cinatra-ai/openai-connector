@@ -22,12 +22,8 @@ export interface OpenAINangoCapability {
     providerConfigKey: string;
     displayName?: string;
   }): Promise<unknown>;
-  /** Upsert a connection record by (providerConfigKey, connectionId). openai
-   *  now OMITS `connectorKey` so the cinatra-side pointer is NOT auto-saved
-   *  before the readback verification (the pointer is saved via
-   *  `saveConnectionRecord` only after the readback compare passes). */
+  /** Import without publishing a pointer. */
   importConnection(input: {
-    connectorKey?: string;
     providerConfigKey: string;
     connectionId: string;
     credentials: { type: string; apiKey: string };
@@ -40,7 +36,7 @@ export interface OpenAINangoCapability {
     connectionId: string,
     opts?: { forceRefresh?: boolean },
   ): Promise<unknown>;
-  /** Publish the verified pointer after writing the settings row. */
+  /** Publish the verified pointer and its settings together. */
   saveConnectionRecord(
     connectorKey: "openai",
     record: {
@@ -55,12 +51,6 @@ export interface OpenAINangoCapability {
   clearConnectionRecords(connectorKey: "openai"): Promise<unknown>;
   /** Provider-config-key bag — only this connector's slug is exposed. */
   providerConfigKeys: { openai: string };
-  /** Connection-id bag — only this connector's slug is exposed. */
-  connectionIds: { openai: string };
-  /** Render-helper: connection status for the settings page. */
-  getStatus(): { status: "connected" | "not_connected"; detail: string };
-  /** Render-helper: the Nango frontend config the connect-card needs. */
-  getFrontendConfig(): { apiURL?: string; baseURL?: string };
 }
 
 export interface OpenAIConnectorDeps {

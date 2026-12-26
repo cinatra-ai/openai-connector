@@ -1,6 +1,6 @@
 # OpenAI
 
-Connect OpenAI so every agent in your workspace can run on GPT models. Configure the connection service (Nango) before saving a key. Only Nango stores the key. The connector keeps your settings locally.
+Connect OpenAI so every agent in your workspace can run on GPT models. Configure the connection service (Nango) before saving a key. Only Nango stores the key. Every save verifies a new copy in Nango before switching the connection and its settings together. A failed save leaves the current connection in place.
 
 ## Works with
 
@@ -13,7 +13,7 @@ Connect OpenAI so every agent in your workspace can run on GPT models. Configure
 - Pick the default OpenAI model and service tier used across the workspace
 - Browse and filter the OpenAI models available to your key
 - Validate the key with OpenAI and verify it in Nango before connecting
-- Disconnect locally first, then delete the key from Nango
+- Disconnect locally first, then delete the key from Nango. Logging and prompt caching preferences stay in place.
 - Write redactable request/response logs for debugging
 - Read chat and agent attachments (PDF, plain text, Markdown, CSV, JSON and images up to 32 MB) as OpenAI files
 - Full configuration, usage, and architecture docs in [docs/USAGE.md](docs/USAGE.md)

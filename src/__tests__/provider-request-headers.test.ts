@@ -28,12 +28,12 @@ function activate(row: StoredRow) {
       }),
     },
     "@cinatra-ai/host:connector-config": {
-      read: () => ({ projectId: row.projectId, organizationId: row.organizationId }),
+      read: () => null,
     },
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
     "nango-system": {
       isNangoConfigured: () => true,
-      getPrimarySavedNangoConnection: () => ({ providerConfigKey: "p", connectionId: "workspace" }),
+      getPrimarySavedNangoConnection: () => ({ providerConfigKey: "p", connectionId: "workspace", metadata: { projectId: row.projectId, organizationId: row.organizationId } }),
       getNangoCredentials: async () => ({ apiKey: row.apiKey }),
     },
   };

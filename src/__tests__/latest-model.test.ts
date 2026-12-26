@@ -102,20 +102,23 @@ async function startProcess() {
   const actions: Record<string, (input: unknown) => Promise<unknown>> = {};
   const services: Record<string, unknown> = {
     "@cinatra-ai/host:connector-config": {
-      read: () => row,
-      write: (_id: string, value: Row) => { row = value; },
+      read: () => ({ loggingEnabled: row.loggingEnabled }),
+      write: () => {},
     },
     "@cinatra-ai/host:notifications": { create: async () => {} },
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
     "@cinatra-ai/host:extension-action-guard": { require: async () => {} },
     "nango-system": {
       isNangoConfigured: () => true,
-      getPrimarySavedNangoConnection: () => connectionId === null ? null : { providerConfigKey: "p", connectionId },
+      getPrimarySavedNangoConnection: () => connectionId === null ? null : { providerConfigKey: "p", connectionId, metadata: row },
       ensureNangoIntegration: async () => {},
       importNangoConnection: async (input: { connectionId: string; credentials: { apiKey: string } }) => {
         keys.set(input.connectionId, input.credentials.apiKey);
       },
-      saveNangoConnectionRecord: async () => { connectionId = "c"; },
+      saveNangoConnectionRecord: async (_key: string, record: { connectionId: string; metadata: Row }) => {
+        connectionId = record.connectionId;
+        row = record.metadata;
+      },
       // Answers from its cache, when that holds a key, unless the caller asks for a fresh read.
       getNangoCredentials: async (_provider: string, id: string, opts?: { forceRefresh?: boolean }) => ({
         apiKey: opts?.forceRefresh ? keys.get(id) : (cachedServiceKey ?? keys.get(id)),
@@ -123,7 +126,6 @@ async function startProcess() {
       deleteNangoConnectionStrict: async (_provider: string, id: string) => { keys.delete(id); },
       clearNangoConnectionRecords: async () => { connectionId = null; },
       providerConfigKeys: { openai: "p" },
-      connectionIds: { openai: "c" },
     },
   };
   register({
@@ -511,24 +513,8 @@ describe("a chosen model", () => {
     row = { defaultModel: "gpt-5.5" };
     listed = ["gpt-6.3-astra"];
     expect(await uiAction("saveConnection", { apiKey: "other-made-up-key", defaultModel: "gpt-5.5" })).toEqual({ banner: "saved" });
-    expect(keys.get("c")).toBe("other-made-up-key");
+    expect(keys.get(connectionId!)).toBe("other-made-up-key");
     expect(row).toMatchObject({ defaultModel: "gpt-5.5" });
-  });
-
-  it.each([
-    ["names no model", {}, "gpt-5.5"],
-    ["names the former one", { defaultModel: "gpt-5.5" }, "gpt-5.5"],
-    ["still shows Latest", { defaultModel: "latest" }, ""],
-  ])("stays when another person made it while a save ran that %s", async (_case, fields, before) => {
-    row = { defaultModel: before };
-    const { opened, open } = gate();
-    listGate = opened;
-    const saved = uiAction("saveConnection", { projectId: "proj_1", ...fields });
-    await vi.waitFor(() => expect(listReads).toHaveLength(1));
-    row = { ...row, defaultModel: "gpt-6.2-sol" };
-    open();
-    expect(await saved).toEqual({ banner: "saved" });
-    expect(row).toMatchObject({ projectId: "proj_1", defaultModel: "gpt-6.2-sol" });
   });
 });
 
@@ -561,72 +547,6 @@ describe("a save without a new key", () => {
       message: "The saved OpenAI key could not be read.",
     });
     expect(row.defaultModel).toBe("");
-  });
-});
-
-describe("a save while another person changes the connection", () => {
-  const during = async (fields: Row & { apiKey?: string }, change: Row & { apiKey?: string }) => {
-    row = { projectId: "proj_1", defaultModel: "" };
-    keys.set("c", "made-up-key");
-    connectionId = "c";
-    const { opened, open } = gate();
-    listGate = opened;
-    const saved = uiAction("saveConnection", fields);
-    await vi.waitFor(() => expect(listReads).toHaveLength(1));
-    const { apiKey, ...settings } = change;
-    if (apiKey) {
-      keys.set("dialog", apiKey);
-      connectionId = "dialog";
-    }
-    row = { ...row, ...settings };
-    const changed = { ...row };
-    open();
-    return { result: await saved, changed };
-  };
-
-  it.each([
-    ["the key", { apiKey: "other-made-up-key" }],
-    ["the project", { projectId: "proj_2" }],
-    ["the organization", { organizationId: "org_2" }],
-  ])("is refused, and overwrites nothing, when %s changed", async (_case, change) => {
-    for (const fields of [{ defaultModel: "gpt-5.5" }, { apiKey: "third-made-up-key", defaultModel: "gpt-5.5" }]) {
-      listReads = [];
-      const { result, changed } = await during(fields, change);
-      expect(result).toMatchObject({ banner: "error", message: expect.stringContaining("changed meanwhile") });
-      expect(row).toEqual(changed);
-    }
-  });
-
-  it("is refused when the connection changes while the saved key is looked up", async () => {
-    row = { projectId: "proj_1", defaultModel: "" };
-    const deps = (await import("../index")).getOpenAIDeps();
-    vi.spyOn(deps.nango, "getCredentials").mockImplementation(async () => {
-      if (listReads.length > 0) row = { ...row, projectId: "proj_2" };
-      return { apiKey: keys.get("c") };
-    });
-    expect(await uiAction("saveConnection", { defaultModel: "gpt-5.5" })).toMatchObject({ banner: "error" });
-    expect(row).toEqual({ projectId: "proj_2", defaultModel: "" });
-  });
-
-  it.each([null, "made-up-service-key"])("is refused when the connection service gets another key, which the stored row does not show (cached: %s)", async (cached) => {
-    cachedServiceKey = cached;
-    row = { projectId: "proj_1", defaultModel: "" };
-    keys.set("c", "made-up-service-key");
-    const { opened, open } = gate();
-    listGate = opened;
-    const saved = uiAction("saveConnection", { defaultModel: "gpt-5.5" });
-    await vi.waitFor(() => expect(listReads).toHaveLength(1));
-    keys.set("c", "other-made-up-key");
-    open();
-    expect(await saved).toMatchObject({ banner: "error", message: expect.stringContaining("Reload the page and save again.") });
-    expect(row).toEqual({ projectId: "proj_1", defaultModel: "" });
-  });
-
-  it("passes when the other person made the same connection", async () => {
-    const same = { apiKey: "other-made-up-key", projectId: "proj_2" };
-    const { result } = await during({ ...same, defaultModel: "gpt-5.5" }, same);
-    expect(result).toEqual({ banner: "saved" });
-    expect({ ...row, apiKey: keys.get("c") }).toMatchObject({ ...same, defaultModel: "gpt-5.5" });
   });
 
   it("reads the list for the project and the organization it keeps", async () => {

@@ -1,15 +1,17 @@
 export type OpenAIServiceTier = "default" | "flex" | "priority";
 
-export type OpenAIConnection = {
+export type OpenAIPreferences = {
+  loggingEnabled?: boolean;
+  promptCachingEnabled?: boolean;
+};
+
+export type OpenAIConnection = OpenAIPreferences & {
   projectId?: string;
   organizationId?: string;
   defaultModel?: string;
   serviceTier?: OpenAIServiceTier;
-  loggingEnabled?: boolean;
-  promptCachingEnabled?: boolean;
   lastValidatedAt?: string;
   availableModels?: string[];
 };
 
-/** Input to `updateOpenAIConnection` (no derived `lastValidatedAt`). */
 export type OpenAIConnectionUpdate = Omit<OpenAIConnection, "lastValidatedAt">;

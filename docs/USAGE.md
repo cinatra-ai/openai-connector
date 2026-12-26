@@ -42,14 +42,14 @@ Once the extension is active, navigate to **Settings → LLM → OpenAI** (or **
 |---|---|---|
 | Default model | Latest | The model used for all agent runs unless overridden. "Latest" follows the newest Astra model in the list of your key. |
 | Service tier | `default` | Choose `default`, `flex`, or `priority`. |
-| API logging | Enabled | Write raw request/response JSON to the log directory for debugging. |
+| API logging | Disabled | Write raw request/response JSON to the log directory for debugging. |
 | Prompt caching | Auto | Enabled automatically in development mode. |
 
 Settings are saved via **Settings → LLM → OpenAI** in the platform UI. The connector validates the API key by calling the OpenAI models endpoint when the connection is saved; invalid keys or network errors are surfaced with an error redirect.
 
 ### Nango credential storage
 
-If your Cinatra instance has Nango configured, the connector stores and retrieves the API key through Nango rather than directly in the database. The connector handles this transparently — the settings UI is the same either way.
+Configure Nango before saving a key. Each save verifies a fresh copy in Nango and publishes its ID and settings in one connection record. Only logging and prompt caching preferences live in the connector row. They survive a disconnect.
 
 ## Usage
 

@@ -4,7 +4,7 @@ import { resolveLoggingEnabled } from "./logging-policy";
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
 import { readSavedConnection, savedPointer } from "./connection-changes";
 import { getOpenAIDeps } from "./deps";
-import { readOpenAIConnection, updateOpenAILoggingEnabled } from "./connection-store";
+import { readPreferences, updatePreferences } from "./connection-store";
 import type { OpenAIConnection, OpenAIServiceTier } from "./openai-connection-types";
 import { latestModel, listModels, ModelListError } from "./latest-model";
 import { withoutKey } from "./without-key";
@@ -122,7 +122,7 @@ export function buildOpenAIRequestHeaders(input: {
 }
 
 function isOpenAILoggingEnabled() {
-  const connection = readOpenAIConnection();
+  const connection = readPreferences();
   // Default OFF everywhere (cinatra#2581 "dev-off" ruling): an explicit
   // stored preference wins; unset is OFF regardless of runtime mode.
   return resolveLoggingEnabled(connection?.loggingEnabled);
@@ -133,7 +133,7 @@ function sleep(milliseconds: number) {
 }
 
 export function getOpenAILoggingSettings() {
-  const connection = readOpenAIConnection();
+  const connection = readPreferences();
   return {
     enabled: resolveLoggingEnabled(connection?.loggingEnabled),
     // Host-resolved (cinatra#981) — this connector no longer owns a raw
@@ -143,7 +143,7 @@ export function getOpenAILoggingSettings() {
 }
 
 export async function saveOpenAILoggingSettings(enabled: boolean) {
-  updateOpenAILoggingEnabled(enabled);
+  updatePreferences({ loggingEnabled: enabled });
 }
 
 /**
@@ -184,7 +184,11 @@ export async function writeOpenAILogFile(input: {
 export type OpenAIConnectionConfig = OpenAIConnection & { apiKey?: string };
 
 export function isOpenAIConnectionReady(connection?: OpenAIConnectionConfig) {
-  return Boolean(connection?.lastValidatedAt && savedPointer());
+  try {
+    return Boolean(connection?.lastValidatedAt && savedPointer());
+  } catch {
+    return false;
+  }
 }
 
 /** The connection the calls use. `forceRefresh` reads the key past the cache of the
@@ -197,7 +201,7 @@ export async function getConfiguredOpenAIConnection(
   const saved = direct ? null : await readSavedConnection(opts);
   const apiKey = direct || saved?.apiKey;
   if (!apiKey) return null;
-  const storedConnection = direct ? readOpenAIConnection() : saved?.settings;
+  const storedConnection: OpenAIConnection | undefined = direct ? readPreferences() : saved?.settings;
   const resolvedConnection: OpenAIConnectionConfig = {
     // Only a model a person chose. An empty one means the latest model, which
     // `resolveOpenAIDefaultModel` finds when a call needs it.

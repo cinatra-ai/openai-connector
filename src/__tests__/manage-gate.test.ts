@@ -82,6 +82,7 @@ function activate(guard: Guard) {
     await new Promise((resolve) => setTimeout(resolve, 0));
     if (guard === "denies") throw new Error(DENIED);
   };
+  let pointer: unknown = { providerConfigKey: "p", connectionId: "old" };
   const services: Record<string, unknown> = {
     "@cinatra-ai/host:connector-config": port("config", {
       read: (_key: string, fallback: unknown) => fallback,
@@ -92,15 +93,14 @@ function activate(guard: Guard) {
     "@cinatra-ai/host:notifications": port("notifications", { create: async () => {} }),
     "nango-system": port("nango", {
       isNangoConfigured: () => true,
-      getPrimarySavedNangoConnection: () => ({ providerConfigKey: "p", connectionId: "old" }),
+      getPrimarySavedNangoConnection: () => pointer,
       ensureNangoIntegration: async () => ({}),
       importNangoConnection: async () => ({}),
       getNangoCredentials: async () => ({ apiKey: API_KEY }),
-      saveNangoConnectionRecord: async () => ({}),
+      saveNangoConnectionRecord: async (_key: string, record: unknown) => { pointer = record; },
       deleteNangoConnectionStrict: async () => ({}),
-      clearNangoConnectionRecords: async () => ({}),
+      clearNangoConnectionRecords: async () => { pointer = null; },
       providerConfigKeys: { openai: "openai-config" },
-      connectionIds: { openai: "openai-connection" },
     }),
   };
   _resetExtensionActionGuardForTests();
@@ -158,8 +158,8 @@ function credentials(): FormData {
   return formData;
 }
 
-const SAVE_WRITES = ["network.fetch", "nango.importNangoConnection", "config.write"];
-const CLEAR_WRITES = ["nango.clearNangoConnectionRecords", "nango.deleteNangoConnectionStrict", "config.write"];
+const SAVE_WRITES = ["network.fetch", "nango.importNangoConnection", "nango.saveNangoConnectionRecord"];
+const CLEAR_WRITES = ["nango.clearNangoConnectionRecords", "nango.deleteNangoConnectionStrict"];
 
 const WRITE_ROADS: Array<{
   road: string;

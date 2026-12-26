@@ -1,46 +1,37 @@
 import { getOpenAIDeps } from "./deps";
-import { clearOpenAIConnection, readOpenAIConnection } from "./connection-store";
+import { settingsOf, updatePreferences } from "./connection-store";
 
 export class ConnectionChangeError extends Error {}
 
 const unreadable = "The saved OpenAI key could not be read.";
-const unconfirmed = "The connection service did not confirm the key. OpenAI is disconnected. Save the key again.";
+const notTaken = "The connection service did not take the key. Nothing was changed.";
+const notSaved = "Unable to save the OpenAI settings. Nothing was changed.";
 const removed = "The OpenAI connection was removed meanwhile. Nothing was saved.";
+const changed = "Nothing was saved: the OpenAI key, project or organization was changed meanwhile. Reload the page and save again.";
 
 const changeKey = Symbol.for("@cinatra-ai/openai-connector:connection-changes");
-type Changes = {
-  end: Promise<void>;
-  clearing: Set<Promise<void>>;
-  disconnects: number;
-  lastRemoved: number;
-  replacing: Promise<void> | null;
-  version: number;
-};
-export function connectionChanges(): Changes {
-  return ((globalThis as typeof globalThis & { [changeKey]?: Changes })[changeKey] ??= {
-    end: Promise.resolve(), clearing: new Set<Promise<void>>(),
-    disconnects: 0, lastRemoved: 0, replacing: null, version: 0,
-  });
+type Changes = { end: Promise<void>; disconnects: number };
+const changes = ((globalThis as typeof globalThis & { [changeKey]?: Changes })[changeKey] ??= {
+  end: Promise.resolve(), disconnects: 0,
+});
+
+// Only local steps wait here. A service that hangs must not block a disconnect.
+function queueChange<T>(run: () => Promise<T>) {
+  const result = changes.end.then(run);
+  changes.end = result.then(() => {}, () => {});
+  return result;
 }
 
-async function within<T>(work: Promise<T>, ms: number, message: string) {
+async function within<T>(work: Promise<T>, ms: number) {
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ConnectionChangeError(message)), ms);
+    timer = setTimeout(() => reject(new Error()), ms);
   });
   try {
     return await Promise.race([work, timeout]);
   } finally {
     clearTimeout(timer!);
   }
-}
-
-// Only the caller races a deadline. The queue retains the work through cleanup.
-function queueChange(run: () => Promise<void>) {
-  const changes = connectionChanges();
-  const result = changes.end.then(run);
-  changes.end = result.catch(() => {});
-  return result;
 }
 
 function keyOf(value: unknown) {
@@ -56,140 +47,132 @@ export function savedPointer() {
   }
 }
 
-export async function readSavedConnection(opts?: { forceRefresh?: boolean }) {
-  const { nango } = getOpenAIDeps();
-  const changes = connectionChanges();
-  const deadline = Date.now() + 30_000;
-  for (let round = 0; round < 3; round++) {
-    while (changes.replacing) await within(changes.replacing, deadline - Date.now(), unreadable);
-    const version = changes.version;
-    const pointer = savedPointer();
-    if (!pointer) return null;
+type Pointer = NonNullable<ReturnType<typeof savedPointer>>;
+
+async function readKey(pointer: Pointer, opts?: { forceRefresh?: boolean }) {
+  try {
     const { providerConfigKey, connectionId } = pointer;
-    const settings = readOpenAIConnection();
-    let apiKey: string | null = null;
-    try {
-      apiKey = keyOf(await within(nango.getCredentials(providerConfigKey, connectionId, opts), 5_000, unreadable));
-    } catch {
-      // The service can quote the key. Retry only if the connection changed.
-    }
+    return keyOf(await within(getOpenAIDeps().nango.getCredentials(providerConfigKey, connectionId, opts), 5_000));
+  } catch {
+    return null;
+  }
+}
+
+export async function readSavedConnection(opts?: { forceRefresh?: boolean }) {
+  let pointer = savedPointer();
+  for (let round = 0; round < 3; round++) {
+    if (!pointer) return null;
+    const apiKey = await readKey(pointer, opts);
+    if (apiKey) return { settings: settingsOf(pointer.metadata), apiKey };
     const current = savedPointer();
-    if (
-      version !== changes.version || current?.connectionId !== connectionId ||
-      current.providerConfigKey !== providerConfigKey
-    ) continue;
-    if (apiKey) return { settings, apiKey };
-    break;
+    if (!current || current.connectionId === pointer.connectionId) break;
+    pointer = current;
   }
   throw new ConnectionChangeError(unreadable);
 }
 
-export async function saveSettings(
-  start: number,
-  apiKey: string | undefined,
-  refuseWhenReplaced: () => Promise<void>,
-  write: () => void,
-) {
-  const { nango } = getOpenAIDeps();
-  const changes = connectionChanges();
-  const previous = changes.end;
-  let expired = false;
-  async function check() {
-    while (changes.clearing.size) await Promise.allSettled(changes.clearing);
-    if (changes.lastRemoved > start) throw new ConnectionChangeError(removed);
-    if (expired) throw new ConnectionChangeError(unconfirmed);
-  }
+export async function startSave(typed?: string) {
+  const disconnects = changes.disconnects;
+  const previous = savedPointer();
+  const apiKey = typed || (previous && await readKey(previous, { forceRefresh: true }));
+  if (!apiKey) throw new ConnectionChangeError(previous ? unreadable : "OpenAI is not connected.");
+  return { disconnects, previous, apiKey, settings: settingsOf(previous?.metadata) };
+}
 
-  const work: Promise<void> = queueChange(async () => {
-    await check();
-    await refuseWhenReplaced();
-    await check();
-    if (!apiKey) return write();
-
-    const providerConfigKey = nango.providerConfigKeys.openai;
-    const connectionId = nango.connectionIds.openai;
-    const record = { providerConfigKey, connectionId };
-    let imported = false;
-    let message = "The connection service did not take the key. Nothing was changed.";
-    try {
-      await nango.ensureIntegration({ provider: "openai", providerConfigKey, displayName: "Cinatra OpenAI" });
-      await check();
-      changes.replacing = work.catch(() => {});
-      changes.version++;
-      await nango.importConnection({ ...record, credentials: { type: "API_KEY", apiKey } });
-      imported = true;
-      message = unconfirmed;
-      await check();
-      const key = keyOf(await nango.getCredentials(providerConfigKey, connectionId, { forceRefresh: true }));
-      await check();
-      if (key !== apiKey) throw new ConnectionChangeError(unconfirmed);
-      message = "The OpenAI settings could not be saved. OpenAI is disconnected. Save the key again.";
-      write();
-      message = unconfirmed;
-      await nango.saveConnectionRecord("openai", record, { multiple: false });
-      await check();
-    } catch {
-      if (expired || imported) {
-        await Promise.allSettled([
-          Promise.resolve().then(() => nango.clearConnectionRecords("openai")),
-          Promise.resolve().then(() => nango.deleteConnectionStrict(providerConfigKey, connectionId)),
-        ]);
-      }
-      throw new ConnectionChangeError(changes.lastRemoved > start ? removed : message);
-    } finally {
-      changes.replacing = null;
-    }
-  });
+async function deleteCopy({ providerConfigKey, connectionId }: Pointer) {
   try {
-    await within(previous, 30_000, "Another change to the OpenAI connection is still running. Nothing was changed. Try again.");
-    await within(work, 30_000, unconfirmed);
-  } finally {
-    expired = true;
+    if (savedPointer()?.connectionId === connectionId) return false;
+    await within(getOpenAIDeps().nango.deleteConnectionStrict(providerConfigKey, connectionId), 5_000);
+    return true;
+  } catch {
+    return false;
   }
 }
 
-export async function disconnect() {
+export async function saveSettings(
+  start: Awaited<ReturnType<typeof startSave>>,
+  metadata: Record<string, unknown>,
+  promptCachingEnabled?: boolean,
+) {
   const { nango } = getOpenAIDeps();
-  const changes = connectionChanges();
-  const saved = savedPointer();
-  const deadline = Date.now() + 5_000;
-  const removalError = "The OpenAI connection could not be removed. Try again.";
-  const warning = "OpenAI is disconnected here. The copy of the key at the connection service may still exist.";
-  const attempt = ++changes.disconnects;
-  let settingsLeft = false;
-  async function disconnectLocally() {
-    try {
-      await nango.clearConnectionRecords("openai");
-    } catch {
-      throw new ConnectionChangeError(removalError);
-    }
-    changes.lastRemoved = Math.max(changes.lastRemoved, attempt);
-    try {
-      clearOpenAIConnection();
-    } catch {
-      settingsLeft = true;
-    }
+  const { previous, apiKey } = start;
+  const connectionId = "cinatra-openai-" + crypto.randomUUID();
+  let importing: Promise<unknown> | undefined;
+  let record: Pointer;
+  const deadline = Date.now() + 30_000;
+
+  async function verify() {
+    const { providerConfigKey } = record;
+    await nango.ensureIntegration({ provider: "openai", providerConfigKey, displayName: "Cinatra OpenAI" });
+    if (Date.now() >= deadline) return false;
+    // Import even an unchanged key because the connect dialog and webhook rewrite the pointer from service metadata.
+    importing = Promise.resolve().then(() =>
+      nango.importConnection({ ...record, credentials: { type: "API_KEY", apiKey } }),
+    );
+    await importing;
+    if (Date.now() >= deadline) return false;
+    const value = await nango.getCredentials(providerConfigKey, connectionId, { forceRefresh: true });
+    return Date.now() < deadline && keyOf(value) === apiKey;
   }
 
-  const local = disconnectLocally();
-  changes.clearing.add(local);
-  const deletion = queueChange(async () => {
-    await local;
-    if (!saved && !nango.isConfigured()) return;
-    const fixed = nango.connectionIds.openai;
-    const ids = new Set([saved?.connectionId ?? fixed, fixed]);
-    const results = await Promise.allSettled([...ids].map(async id =>
-      nango.deleteConnectionStrict(id === saved?.connectionId ? saved.providerConfigKey : nango.providerConfigKeys.openai, id),
-    ));
-    if (results.some(result => result.status === "rejected")) throw new ConnectionChangeError(warning);
-  });
-  const done = () => changes.clearing.delete(local);
-  void local.then(done, done);
-  await within(local, 5_000, removalError);
-  try {
-    await within(deletion, deadline - Date.now(), warning);
-  } catch {
-    throw new ConnectionChangeError(settingsLeft ? removalError : warning);
+  function discard() {
+    if (!importing) return;
+    // A timed-out import can still create the copy.
+    void importing.catch(() => {}).then(async () => {
+      if (!await deleteCopy(record)) console.warn("Could not confirm removal of the unpublished OpenAI key.");
+    });
   }
-  if (settingsLeft) throw new ConnectionChangeError(removalError);
+
+  try {
+    record = { providerConfigKey: nango.providerConfigKeys.openai, connectionId, metadata };
+    if (!await within(verify(), 30_000)) throw new ConnectionChangeError(notTaken);
+  } catch {
+    discard();
+    throw new ConnectionChangeError(notTaken);
+  }
+
+  await queueChange(async () => {
+    if (changes.disconnects !== start.disconnects) throw new ConnectionChangeError(removed);
+    if (Date.now() >= deadline) throw new ConnectionChangeError(notTaken);
+    if (savedPointer()?.connectionId !== previous?.connectionId) throw new ConnectionChangeError(changed);
+    try {
+      await nango.saveConnectionRecord("openai", record, { multiple: false });
+    } catch {
+      if (savedPointer()?.connectionId !== connectionId) throw new ConnectionChangeError(notSaved);
+    }
+  }).catch(error => {
+    discard();
+    throw error;
+  });
+  if (promptCachingEnabled !== undefined) {
+    try {
+      updatePreferences({ promptCachingEnabled });
+    } catch {
+      console.warn("Could not save the OpenAI prompt caching preference.");
+    }
+  }
+  return previous && !await deleteCopy(previous)
+    ? " The earlier copy of the key at the connection service may still exist."
+    : "";
+}
+
+export async function disconnect() {
+  changes.disconnects++;
+  const { nango } = getOpenAIDeps();
+  const previous = await queueChange(async () => {
+    const failed = new ConnectionChangeError("The OpenAI connection could not be removed. Try again.");
+    try {
+      const pointer = savedPointer();
+      // The host can report an error after the record is gone.
+      await nango.clearConnectionRecords("openai").catch(() => {
+        if (savedPointer()) throw failed;
+      });
+      return pointer;
+    } catch {
+      throw failed;
+    }
+  });
+  if (previous && !await deleteCopy(previous)) {
+    throw new ConnectionChangeError("OpenAI is disconnected here. The copy of the key at the connection service may still exist.");
+  }
 }

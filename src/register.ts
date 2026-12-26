@@ -130,8 +130,6 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
     // values (same note as the host-era binding).
     nango: {
       isConfigured: () => nango().isNangoConfigured(),
-      getStatus: () => nango().getNangoStatus(),
-      getFrontendConfig: () => nango().getNangoFrontendConfig(),
       getPrimarySavedConnection: (connectorKey) => nango().getPrimarySavedNangoConnection(connectorKey),
       ensureIntegration: (input) =>
         nango().ensureNangoIntegration(input as Parameters<NangoSystemSurface["ensureNangoIntegration"]>[0]),
@@ -148,9 +146,6 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
       clearConnectionRecords: (connectorKey) => nango().clearNangoConnectionRecords(connectorKey),
       get providerConfigKeys() {
         return { openai: nango().providerConfigKeys.openai };
-      },
-      get connectionIds() {
-        return { openai: nango().connectionIds.openai };
       },
     },
   };

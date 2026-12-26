@@ -1,14 +1,12 @@
-import { afterEach, expect, it, vi } from "vitest";
-import {
-  clearOpenAIConnection,
-  readOpenAIConnection,
-  updateOpenAIConnection,
-  updateOpenAILoggingEnabled,
-} from "../connection-store";
-import { _resetOpenAIDepsForTests } from "../deps";
-import { getConfiguredOpenAIConnection, isOpenAIConnectionReady } from "../index";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeOpenAIConnectionActions } from "../actions-core";
-import { register } from "../register";
+import { readOpenAIConnection } from "../connection-store";
+import { _resetOpenAIDepsForTests, registerOpenAIConnector, type OpenAINangoCapability } from "../deps";
+import {
+  getConfiguredOpenAIConnection as read, getOpenAILoggingSettings,
+  isOpenAIConnectionReady, saveOpenAILoggingSettings,
+} from "../index";
+import { registerOpenAIUiActions } from "../register-ui-actions";
 
 vi.mock("next/navigation", () => ({
   redirect(url: string) {
@@ -16,455 +14,393 @@ vi.mock("next/navigation", () => ({
   },
 }));
 
-function activate(development = false, nango: object = { isNangoConfigured: () => false, getPrimarySavedNangoConnection: () => null }) {
-  const notify = vi.fn(async () => {});
-  const capture = vi.fn(async () => {});
-  const rows = new Map<string, unknown>();
-  const write = vi.fn((id: string, value: unknown) => { rows.set(id, value); });
-  const services: Record<string, unknown> = {
-    "@cinatra-ai/host:connector-config": {
-      read: (id: string, fallback: unknown) => rows.get(id) ?? fallback,
-      write,
-    },
-    "@cinatra-ai/host:runtime-mode": { isDevelopment: () => development },
-    "@cinatra-ai/host:extension-action-guard": { require: async () => {} },
-    "@cinatra-ai/host:notifications": { create: notify },
-    "nango-system": nango,
-  };
-  let save!: (input: unknown) => Promise<unknown>;
-  let clear!: typeof save;
-  let surface!: { getConfiguredAPIKey(): Promise<string | null> };
-  register({
-    capabilities: {
-      resolveProviders: (id: string) => services[id] ? [{ impl: services[id] }] : [],
-      registerProvider(id: string, provider: { impl: typeof surface }) {
-        if (id === "llm-provider-surface") surface = provider.impl;
-      },
-    },
-    logger: { capture },
-    ui: {
-      registerAction(action: { id: string; handler: typeof save }) {
-        if (action.id === "saveConnection") save = action.handler;
-        if (action.id === "clearConnection") clear = action.handler;
-      },
-    },
-  } as never);
-  return { rows, write, notify, capture, save, clear, surface };
-}
+const old = { apiKey: "sk-firstMarker-endFirst", projectId: "p1", organizationId: "o1", defaultModel: "gpt-5.5" };
+const fresh = { apiKey: "sk-secondMarker-endSecond", projectId: "p2", organizationId: "o2", defaultModel: "gpt-5.6" };
+const success = "OpenAI API was successfully connected.";
+const earlier = " The earlier copy of the key at the connection service may still exist.";
+const notTaken = "The connection service did not take the key. Nothing was changed.";
+const notSaved = "Unable to save the OpenAI settings. Nothing was changed.";
+const warning = "OpenAI is disconnected here. The copy of the key at the connection service may still exist.";
+const removed = "The OpenAI connection was removed meanwhile. Nothing was saved.";
+const changed = "Nothing was saved: the OpenAI key, project or organization was changed meanwhile. Reload the page and save again.";
+const unreadable = "The saved OpenAI key could not be read.";
+const failure = (message: string) => ({ banner: "error", error: message, message });
+const secret = new Error("service text " + fresh.apiKey);
+const saved = { banner: "saved" };
+const cleared = { banner: "cleared" };
+
+type Pointer = NonNullable<ReturnType<OpenAINangoCapability["getPrimarySavedConnection"]>>;
+type Copy = Pointer & { apiKey: string };
+type Step = "ensure" | "import" | "read" | "delete" | "publish" | "clear";
+type Mode = "reject" | "lost" | "late" | "never" | "null" | "wrong";
+const address = (p: Pointer) => p.providerConfigKey + "/" + p.connectionId;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("fetch", async () => Response.json({
+    data: [old.defaultModel, fresh.defaultModel, "gpt-6.3-astra"].map(id => ({ id })),
+  }));
+});
 
 afterEach(() => {
-  // Some tests leave a service call pending forever.
-  Reflect.deleteProperty(globalThis, Symbol.for("@cinatra-ai/openai-connector:connection-changes"));
   _resetOpenAIDepsForTests();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-const newKey = "sk-rotationMarker-secretSuffix";
+function setup(initial: "saved" | "dialog" | "empty" = "saved") {
+  const { apiKey, ...metadata } = old;
+  let pointer: Pointer | null = initial === "empty" ? null : {
+    connectionId: "original", providerConfigKey: "other",
+    metadata: initial === "dialog" ? undefined : metadata,
+  };
+  const copies = new Map<string, Copy>();
+  if (pointer) copies.set(address(pointer), { ...pointer, apiKey });
+  const modes: Partial<Record<Step, Mode>> = {};
+  let resume!: () => void;
+  async function step<T>(name: Step, effect: (mode?: Mode) => T) {
+    const mode = modes[name];
+    delete modes[name];
+    if (mode === "reject") throw secret;
+    if (mode === "late") await new Promise<void>(resolve => { resume = resolve; });
+    if (mode === "never") await new Promise(() => {});
+    const result = effect(mode);
+    if (mode === "lost") throw secret;
+    return result;
+  }
 
-const old = { apiKey: "old-key", projectId: "old-project", organizationId: "old-org" };
-const fresh = { apiKey: newKey, projectId: "new-project", organizationId: "new-org" };
-const unreadable = "The saved OpenAI key could not be read.";
-const unconfirmed = "The connection service did not confirm the key. OpenAI is disconnected. Save the key again.";
-const removalError = "The OpenAI connection could not be removed. Try again.";
-const warning = "OpenAI is disconnected here. The copy of the key at the connection service may still exist.";
-const failure = (message: string) => ({ banner: "error", error: message, message });
-const secret = new Error("service text " + newKey);
+  const nango: OpenAINangoCapability = {
+    isConfigured: () => true,
+    providerConfigKeys: { openai: "provider" },
+    getPrimarySavedConnection: () => pointer,
+    ensureIntegration: () => step("ensure", () => {}),
+    importConnection: ({ credentials, ...record }) => step("import", () => {
+      copies.set(address(record), structuredClone({ ...record, apiKey: credentials.apiKey }));
+    }),
+    getCredentials: (provider, id, opts) => step("read", mode => {
+      if (mode === "null") return null;
+      const copy = copies.get(provider + "/" + id);
+      if (!copy) return null;
+      if (mode === "wrong" || (id !== pointer?.connectionId && !opts?.forceRefresh)) return "stale";
+      return { apiKey: copy.apiKey };
+    }),
+    saveConnectionRecord: (_, record) => step("publish", () => { pointer = structuredClone(record); }),
+    clearConnectionRecords: () => step("clear", () => { pointer = null; }),
+    deleteConnectionStrict: (provider, id) => step("delete", () => { copies.delete(provider + "/" + id); }),
+  };
+  let row: unknown;
+  const notify = vi.fn(async (_input: { body: string }) => {});
+  const capture = vi.fn(async () => {});
+  registerOpenAIConnector({
+    nango, createNotification: notify, captureLog: capture,
+    captureLogDirectory: () => "", isAppDevelopmentMode: () => false,
+    readConnectorConfigFromDatabase: <T,>(_id: string, fallback: T) => (row ?? fallback) as T,
+    writeConnectorConfigToDatabase: (_, value) => { row = value; },
+  });
+  const requireManage = async () => {};
+  const actions = makeOpenAIConnectionActions(requireManage);
+  type Handler = (input?: unknown) => Promise<unknown>;
+  const handlers: Record<string, Handler> = {};
+  registerOpenAIUiActions({
+    ui: { registerAction: ({ id, handler }: { id: string; handler: Handler }) => { handlers[id] = handler; } },
+  } as never, { requireManage, actions });
 
-function gate() {
-  let release!: () => void;
-  const pending = new Promise<void>(resolve => { release = resolve; });
-  return { pending, release };
+  async function check(expected: Partial<typeof old> | null, keys: string[], body?: string) {
+    await vi.advanceTimersByTimeAsync(0);
+    const connection = await read();
+    if (expected) expect(connection).toMatchObject(expected);
+    else expect(connection).toBeNull();
+    expect([...copies.values()].map(c => c.apiKey).sort()).toEqual([...keys].sort());
+    expect(notify.mock.calls.map(([input]) => input.body)).toEqual(body ? [body] : []);
+    const visible = [row, pointer, ...Array.from(copies.values(), c => c.metadata),
+      notify.mock.calls, capture.mock.calls, vi.mocked(console.warn).mock.calls, vi.mocked(console.error).mock.calls];
+    expect(JSON.stringify(visible)).not.toMatch(/firstMarker|secondMarker|endFirst|endSecond|service text/i);
+  }
+
+  return {
+    modes, copies, nango, check, resume: () => resume(), row: () => row, pointer: () => pointer,
+    save: handlers.saveConnection, clear: handlers.clearConnection, current: handlers.currentConfig,
+    rewrite() {
+      const { apiKey: _, ...record } = copies.get(address(pointer!))!;
+      pointer = structuredClone(record);
+    },
+  };
 }
 
-function rotation(id = "workspace", observe = (_step: string) => {}) {
-  const connections = new Map([[id, old.apiKey]]);
-  type Pointer = { providerConfigKey: string; connectionId: string };
-  let pointer: Pointer | null = { providerConfigKey: "cinatra-openai", connectionId: id };
-  const drop = vi.fn(async (_provider: string, id: string) => {
-    connections.delete(id);
-    observe("delete");
+it("publishes a first connection and keeps both preferences after disconnect", async () => {
+  const s = setup("empty");
+  await saveOpenAILoggingSettings(true);
+  expect(await s.save({ ...fresh, promptCachingEnabled: true })).toEqual(saved);
+  await s.check(fresh, [fresh.apiKey], success);
+  expect(s.pointer()?.connectionId).toMatch(/^cinatra-openai-[0-9a-f-]{36}$/);
+  expect(await read()).toMatchObject({
+    availableModels: expect.arrayContaining([old.defaultModel, fresh.defaultModel]),
+    lastValidatedAt: expect.any(String), promptCachingEnabled: true, loggingEnabled: true,
   });
-  const nango = {
-    isNangoConfigured: vi.fn(() => true),
-    providerConfigKeys: { openai: pointer.providerConfigKey },
-    connectionIds: { openai: "workspace" },
-    getPrimarySavedNangoConnection: vi.fn(() => pointer),
-    getNangoCredentials: vi.fn(async (_provider?: string, id = pointer?.connectionId, opts?: { forceRefresh?: boolean }): Promise<{ apiKey: string | undefined } | null> => {
-      if (opts?.forceRefresh) observe("readback");
-      const apiKey = connections.get(id ?? "");
-      return apiKey ? { apiKey } : null;
-    }),
-    ensureNangoIntegration: vi.fn(async () => {
-      observe("ensure");
-      return {};
-    }),
-    importNangoConnection: vi.fn(async (input: { connectionId: string; credentials: { apiKey: string } }) => {
-      connections.set(input.connectionId, input.credentials.apiKey);
-      observe("import");
-    }),
-    saveNangoConnectionRecord: vi.fn(async (_key: string, record: Pointer) => {
-      observe("before publish");
-      pointer = record;
-      observe("publish");
-    }),
-    deleteNangoConnectionStrict: drop,
-    clearNangoConnectionRecords: vi.fn(async () => { pointer = null; }),
-  };
-  const host = activate(false, nango);
-  host.write.mockImplementation((name, value) => {
-    host.rows.set(name, value);
-    observe("write");
+  expect(await s.clear()).toEqual(cleared);
+  await s.check(null, [], success);
+  expect(s.row()).toEqual({ loggingEnabled: true, promptCachingEnabled: true });
+});
+
+it.each([true, false])("survives a webhook rewrite after saving with a new key = %s", async replace => {
+  const s = setup();
+  const expected = { ...fresh, apiKey: replace ? fresh.apiKey : old.apiKey };
+  expect(await s.save({ ...fresh, apiKey: replace ? fresh.apiKey : "", serviceTier: "priority" })).toEqual(saved);
+  await s.check(expected, [expected.apiKey], success);
+  const published = s.pointer();
+  expect(published?.connectionId).not.toBe("original");
+  s.rewrite();
+  expect(s.pointer()).toEqual(published);
+  expect(await read()).toMatchObject({ serviceTier: "priority", lastValidatedAt: expect.any(String) });
+  await s.check(expected, [expected.apiKey], success);
+});
+
+it("uses a dialog key without borrowing scope or a model", async () => {
+  const s = setup("dialog");
+  await s.check({ apiKey: old.apiKey, projectId: undefined, organizationId: undefined, defaultModel: undefined }, [old.apiKey]);
+  expect(await s.save({ ...fresh, apiKey: "" })).toEqual(saved);
+  await s.check({ ...fresh, apiKey: old.apiKey }, [old.apiKey], success);
+});
+
+for (const name of ["ensure", "import", "read"] as const) {
+  it.each(["reject", "lost", "late", "never"] as const)(name + " %s preserves the previous connection", async mode => {
+    const s = setup();
+    s.modes[name] = mode;
+    const result = s.save(fresh);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await result).toEqual(failure(notTaken));
+    if (mode === "late") s.resume();
+    await s.check(old, [old.apiKey]);
   });
-  const oldRow = {
-    projectId: old.projectId, organizationId: old.organizationId, defaultModel: "old-model",
-    availableModels: ["old-model"], lastValidatedAt: "then", serviceTier: "flex",
-  };
-  host.rows.set("openai", oldRow);
-  vi.stubGlobal("fetch", async () => Response.json({ data: [{ id: "gpt-6.3-astra" }] }));
-  const save = (apiKey = newKey, projectId = "new-project") => host.save({ apiKey, projectId, organizationId: fresh.organizationId });
-  return { ...host, save, nango, connections, oldRow, pointer: () => pointer };
 }
 
-it("clears credentials and validation while keeping preferences", () => {
-  const { rows } = activate();
-  const preferences = {
-    defaultModel: "chosen", serviceTier: "priority", loggingEnabled: true, promptCachingEnabled: false,
-  } as const;
-  updateOpenAIConnection({
-    ...preferences, projectId: "p", organizationId: "o", availableModels: ["chosen"],
+it("shares the deadline between steps", async () => {
+  const s = setup();
+  s.modes.ensure = s.modes.import = "late";
+  const result = s.save(fresh);
+  await vi.advanceTimersByTimeAsync(25_000);
+  s.resume();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(await result).toEqual(failure(notTaken));
+  s.resume();
+  await s.check(old, [old.apiKey]);
+});
+
+it.each(["wrong", "null"] as const)("refuses a %s read-back", async mode => {
+  const s = setup();
+  s.modes.read = mode;
+  expect(await s.save(fresh)).toEqual(failure(notTaken));
+  await s.check(old, [old.apiKey]);
+});
+
+it.each(["reject", "lost"] as const)("resolves a pointer write that reports failure (%s)", async mode => {
+  const s = setup();
+  s.modes.publish = mode;
+  const landed = mode === "lost";
+  expect(await s.save(fresh)).toEqual(landed ? saved : failure(notSaved));
+  if (landed) await s.check(fresh, [fresh.apiKey], success);
+  else await s.check(old, [old.apiKey]);
+});
+
+it("returns before cleanup and logs a single safe line on failure", async () => {
+  const s = setup();
+  s.modes.import = "lost";
+  s.modes.delete = "late";
+  expect(await s.save(fresh)).toEqual(failure(notTaken));
+  await s.check(old, [old.apiKey, fresh.apiKey]);
+  s.resume();
+  await s.check(old, [old.apiKey]);
+  s.modes.publish = s.modes.delete = "reject";
+  expect(await s.save(fresh)).toEqual(failure(notSaved));
+  await s.check(old, [old.apiKey, fresh.apiKey]);
+  expect(vi.mocked(console.warn).mock.calls).toEqual([["Could not confirm removal of the unpublished OpenAI key."]]);
+});
+
+for (const name of ["save", "clear"] as const) {
+  it.each(["reject", "lost", "never", "late"] as const)(name + " warns on unconfirmed deletion (%s)", async mode => {
+    const s = setup();
+    s.modes.delete = mode;
+    const result = s[name](fresh);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const replace = name === "save";
+    expect(await result).toEqual(replace ? saved : failure(warning));
+    const keys = replace ? [fresh.apiKey] : [];
+    const body = replace ? success + earlier : undefined;
+    await s.check(replace ? fresh : null, mode === "lost" ? keys : [...keys, old.apiKey], body);
+    if (mode === "late") {
+      s.resume();
+      await s.check(replace ? fresh : null, keys, body);
+    }
   });
-  expect(readOpenAIConnection()).toMatchObject({ projectId: "p", organizationId: "o", availableModels: ["chosen"] });
-  clearOpenAIConnection();
-  expect(rows.get("openai")).toStrictEqual({ ...preferences, availableModels: [] });
+}
+
+it("clears the stored provider and permits a later save", async () => {
+  const s = setup();
+  expect(await s.clear()).toEqual(cleared);
+  await s.check(null, []);
+  expect(await s.save(fresh)).toEqual(saved);
+  await s.check(fresh, [fresh.apiKey], success);
 });
 
-it.each([true, false])("applies defaults only on read in development mode %s", (development) => {
-  const { rows } = activate(development);
-  expect(readOpenAIConnection()).toBeNull();
-  updateOpenAIConnection({});
-  expect(rows.get("openai")).toStrictEqual({ lastValidatedAt: expect.any(String) });
-  expect(readOpenAIConnection()).toMatchObject({
-    serviceTier: development ? "flex" : "default",
-    promptCachingEnabled: development, loggingEnabled: false, availableModels: [],
-  });
-  expect(readOpenAIConnection()?.defaultModel).toBeUndefined();
+it("leaves unreferenced keys alone when disconnected", async () => {
+  const s = setup("empty");
+  s.copies.set("provider/workspace", { providerConfigKey: "provider", connectionId: "workspace", apiKey: old.apiKey });
+  s.modes.delete = "reject";
+  expect(await s.clear()).toEqual(cleared);
+  await s.check(null, [old.apiKey]);
 });
 
-it("ignores plaintext keys and invalid settings", () => {
-  const { rows } = activate();
-  rows.set("openai", {
-    apiKey: "fake", serviceTier: "other", loggingEnabled: "true", promptCachingEnabled: 1,
-    availableModels: ["model", 1], defaultModel: 5, projectId: [], organizationId: {}, lastValidatedAt: true,
-  });
-  expect(readOpenAIConnection()).toEqual({
-    serviceTier: "default", loggingEnabled: false, promptCachingEnabled: false, availableModels: [],
-  });
-  updateOpenAIConnection({});
-  expect(rows.get("openai")).not.toHaveProperty("apiKey");
+it("reports a failed local clear", async () => {
+  const s = setup();
+  s.modes.clear = "reject";
+  expect(await s.clear()).toEqual(failure("The OpenAI connection could not be removed. Try again."));
+  await s.check(old, [old.apiKey]);
 });
 
-it("changes only logging and warns when enabling it", () => {
-  const { rows } = activate();
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  const prior = { projectId: "private", lastValidatedAt: "then" };
-  rows.set("openai", prior);
-  updateOpenAILoggingEnabled(true);
-  expect(rows.get("openai")).toStrictEqual({ ...prior, loggingEnabled: true });
-  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/full request and response bodies.*local log file/i));
-  expect(warn.mock.calls.flat().join(" ")).not.toMatch(/sealed|private/);
-  updateOpenAILoggingEnabled(false);
-  expect(rows.get("openai")).toStrictEqual({ ...prior, loggingEnabled: false });
-  expect(warn).toHaveBeenCalledTimes(1);
+it("removes the copy when the local clear lands but reports an error", async () => {
+  const s = setup();
+  s.modes.clear = "lost";
+  expect(await s.clear()).toEqual(cleared);
+  await s.check(null, []);
 });
 
-it("ignores an old sealed key and drops it and its mark on the next write", async () => {
-  const { rows, nango, oldRow } = rotation();
-  rows.set("openai", { ...oldRow, apiKey: { ciphertext: "sealed", iv: "iv" }, copyId: "old" });
-  await nango.clearNangoConnectionRecords();
-  expect(await getConfiguredOpenAIConnection()).toBeNull();
-  expect(nango.getNangoCredentials).not.toHaveBeenCalled();
-  expect(isOpenAIConnectionReady({ ...old, lastValidatedAt: "then" })).toBe(false);
-  expect(readOpenAIConnection()).not.toHaveProperty("apiKey");
-  updateOpenAILoggingEnabled(false);
-  expect(rows.get("openai")).toEqual({ ...oldRow, loggingEnabled: false });
+it.each(["saved", "empty"] as const)("disconnect invalidates a stalled save starting from %s", async initial => {
+  const s = setup(initial);
+  s.modes.import = "late";
+  const result = s.save(fresh);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await s.clear()).toEqual(cleared);
+  await s.check(null, []);
+  s.resume();
+  expect(await result).toEqual(failure(removed));
+  await s.check(null, []);
 });
 
-it("uses the supplied key with just its own scope, without reading the service", async () => {
-  const { nango } = rotation();
-  expect(await getConfiguredOpenAIConnection(fresh)).toMatchObject(fresh);
-  expect(await getConfiguredOpenAIConnection({ apiKey: newKey })).toMatchObject({
-    apiKey: newKey, projectId: undefined, organizationId: undefined,
-  });
-  expect(nango.getPrimarySavedNangoConnection).not.toHaveBeenCalled();
-  expect(nango.getNangoCredentials).not.toHaveBeenCalled();
+it("disconnects while an import never answers", async () => {
+  const s = setup();
+  s.modes.import = "never";
+  const result = s.save(fresh);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await s.clear()).toEqual(cleared);
+  await s.check(null, []);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(await result).toEqual(failure(notTaken));
+  await s.check(null, []);
 });
 
-it.each(["missing", "reject", "timeout"])("reports a dialog key that cannot be read (%s)", async mode => {
-  vi.useFakeTimers();
-  const { nango, connections } = rotation("dialog");
-  connections.set("workspace", "other-key");
-  expect(isOpenAIConnectionReady({})).toBe(false);
-  expect(isOpenAIConnectionReady({ lastValidatedAt: "then" })).toBe(true);
-  if (mode === "missing") connections.delete("dialog");
-  if (mode === "reject") nango.getNangoCredentials.mockRejectedValueOnce(secret);
-  if (mode === "timeout") nango.getNangoCredentials.mockReturnValueOnce(new Promise(() => {}));
-  const result = expect(getConfiguredOpenAIConnection()).rejects.toThrow(unreadable);
+it("lets readers use the old connection while two saves compete", async () => {
+  const s = setup();
+  s.modes.read = "late";
+  const slower = s.save({ ...fresh, apiKey: "competing-key" });
+  await vi.advanceTimersByTimeAsync(0);
+  await s.check(old, ["competing-key", old.apiKey]);
+  expect(await s.save(fresh)).toEqual(saved);
+  s.resume();
+  expect(await slower).toEqual(failure(changed));
+  await s.check(fresh, [fresh.apiKey], success);
+});
+
+it("retries a read whose copy disappeared during publication", async () => {
+  const s = setup();
+  s.modes.read = "late";
+  const reading = read();
+  expect(await s.save(fresh)).toEqual(saved);
+  s.resume();
+  expect(await reading).toMatchObject(fresh);
+  await s.check(fresh, [fresh.apiKey], success);
+});
+
+it("times out an unreadable key without changing the connection", async () => {
+  const s = setup();
+  s.modes.read = "never";
+  const result = expect(read()).rejects.toThrow(unreadable);
   await vi.advanceTimersByTimeAsync(5_000);
   await result;
-  expect(nango.getNangoCredentials).toHaveBeenCalledWith("cinatra-openai", "dialog", undefined);
+  await s.check(old, [old.apiKey]);
 });
 
-it("stops after three reads across changing dialog pointers", async () => {
-  const { nango } = rotation();
-  let id = 0;
-  nango.getPrimarySavedNangoConnection.mockImplementation(() => ({
-    providerConfigKey: "p", connectionId: String(++id),
+it("ignores malformed metadata and tolerates a missing extension on settings pages", async () => {
+  const s = setup();
+  s.pointer()!.metadata = { projectId: 1, defaultModel: {}, availableModels: ["x", 1], serviceTier: false };
+  expect(readOpenAIConnection()).toEqual({});
+  s.nango.getPrimarySavedConnection = () => { throw secret; };
+  expect(await s.current()).toEqual({ defaultModel: "latest", serviceTier: "default" });
+  expect(getOpenAILoggingSettings().enabled).toBe(false);
+  expect(isOpenAIConnectionReady({ lastValidatedAt: "then" })).toBe(false);
+  await expect(read()).rejects.toThrow(unreadable);
+});
+
+it("queues a disconnect behind a local publication and removes the published copy", async () => {
+  const s = setup();
+  s.modes.publish = "late";
+  const saving = s.save(fresh);
+  await vi.advanceTimersByTimeAsync(0);
+  const clearing = s.clear();
+  await s.check(old, [old.apiKey, fresh.apiKey]);
+  s.resume();
+  expect(await saving).toEqual(saved);
+  expect(await clearing).toEqual(cleared);
+  await s.check(null, [], success);
+});
+
+it("does not delete a lost import that the dialog has published", async () => {
+  const s = setup("empty");
+  s.modes.read = "late";
+  const saving = s.save(fresh);
+  await vi.advanceTimersByTimeAsync(0);
+  const [copy] = s.copies.values();
+  await s.nango.saveConnectionRecord("openai", {
+    providerConfigKey: copy.providerConfigKey, connectionId: copy.connectionId, metadata: copy.metadata,
+  });
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(await saving).toEqual(failure(notTaken));
+  s.resume();
+  await s.check(fresh, [fresh.apiKey]);
+});
+
+it("stops after three failed reads even if a fourth pointer would work", async () => {
+  const s = setup();
+  const pointers = ["missing1", "missing2", "missing3"].map(connectionId => ({
+    connectionId, providerConfigKey: "other",
   }));
-  await expect(getConfiguredOpenAIConnection()).rejects.toThrow(unreadable);
-  expect(nango.getNangoCredentials).toHaveBeenCalledTimes(3);
+  s.nango.getPrimarySavedConnection = () => pointers.shift() ?? s.pointer();
+  await expect(read()).rejects.toThrow(unreadable);
+  await s.check(old, [old.apiKey]);
 });
 
-it("leaves setup untouched without the connection service", async () => {
-  const { save, write, notify } = activate();
-  const fetch = vi.fn();
-  vi.stubGlobal("fetch", fetch);
-  expect(await save(fresh)).toEqual(failure(
+it("keeps the previous connection when the provider rejects the key", async () => {
+  const s = setup();
+  vi.stubGlobal("fetch", async () => new Response(secret.message, { status: 401 }));
+  expect(await s.save(fresh)).toEqual(failure(
+    "OpenAI refused to list its models (HTTP 401). Check the API key, the project and the organization.",
+  ));
+  await s.check(old, [old.apiKey]);
+});
+
+it("leaves setup untouched without a configured service", async () => {
+  const s = setup("empty");
+  s.nango.isConfigured = () => false;
+  expect(await s.save(fresh)).toEqual(failure(
     "Configure the connection service first so OpenAI API requests can authenticate.",
   ));
-  const form = new FormData();
-  form.set("redirectTo", "/setup/ai");
-  form.set("apiKey", newKey);
-  await expect(makeOpenAIConnectionActions(async () => {}).saveConnection(form)).rejects.toMatchObject({
-    digest: expect.stringContaining("/setup/ai?error=Configure%20the%20connection%20service"),
-  });
-  expect(fetch).not.toHaveBeenCalled();
-  expect(write).not.toHaveBeenCalled();
-  expect(notify).not.toHaveBeenCalled();
+  await s.check(null, []);
 });
 
-it("validates before any change", async () => {
-  const { save, nango, write } = rotation();
-  vi.stubGlobal("fetch", async () => Response.json({}, { status: 401 }));
-  expect(await save()).toMatchObject({ banner: "error" });
-  expect(nango.ensureNangoIntegration).not.toHaveBeenCalled();
-  expect(write).not.toHaveBeenCalled();
-  expect(await getConfiguredOpenAIConnection()).toMatchObject(old);
+it("keeps the scope, model and tier from the starting pointer on a blank form", async () => {
+  const s = setup();
+  s.pointer()!.metadata!.serviceTier = "flex";
+  expect(await s.save({ projectId: " ", organizationId: "", serviceTier: "default" })).toEqual(saved);
+  expect(await read()).toMatchObject({ serviceTier: "flex" });
+  await s.check(old, [old.apiKey], success);
 });
 
-it.each(["workspace", "dialog"])("reads a whole connection at every step of replacing %s", async id => {
-  const reads: Array<[string, ReturnType<typeof getConfiguredOpenAIConnection>]> = [];
-  const { save, rows, surface, nango } = rotation(id, step => reads.push([step, getConfiguredOpenAIConnection()]));
-  expect(await save()).toEqual({ banner: "saved" });
-  expect(reads.map(([step]) => step)).toEqual(["ensure", "import", "readback", "write", "before publish", "publish"]);
-  for (const [step, read] of reads) {
-    const value = await read;
-    expect(value, step).toMatchObject(value?.apiKey === old.apiKey ? old : fresh);
-  }
-  expect(nango.getNangoCredentials).toHaveBeenCalledWith("cinatra-openai", "workspace", { forceRefresh: true });
-  expect(await surface.getConfiguredAPIKey()).toBe(newKey);
-  expect(rows.get("openai")).not.toHaveProperty("apiKey");
-  expect(rows.get("openai")).not.toHaveProperty("copyId");
-});
-
-it("restarts a read that crossed a replacement under the same id", async () => {
-  const { save, nango, connections } = rotation();
-  const wait = gate();
-  nango.getNangoCredentials.mockImplementationOnce(async () => {
-    await wait.pending;
-    return { apiKey: connections.get("workspace") };
-  });
-  const read = getConfiguredOpenAIConnection();
-  expect(await save()).toEqual({ banner: "saved" });
-  wait.release();
-  expect(await read).toMatchObject(fresh);
-});
-
-it.each(["ensure", "import"])("keeps the previous connection when %s rejects", async step => {
-  const { save, nango, write, notify, capture } = rotation();
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  if (step === "ensure") nango.ensureNangoIntegration.mockRejectedValueOnce(secret);
-  else nango.importNangoConnection.mockRejectedValueOnce(secret);
-  expect(await save()).toEqual(failure("The connection service did not take the key. Nothing was changed."));
-  expect(write).not.toHaveBeenCalled();
-  expect(await getConfiguredOpenAIConnection()).toMatchObject(old);
-  for (const sink of [warn, notify, capture, nango.deleteNangoConnectionStrict]) expect(sink).not.toHaveBeenCalled();
-});
-
-it.each(["wrong", "missing", "reject", "publish"])("disconnects on failed confirmation (%s)", async step => {
-  const { save, nango, connections, pointer, write } = rotation("dialog");
-  if (step === "publish") nango.saveNangoConnectionRecord.mockRejectedValueOnce(secret);
-  else if (step === "reject") nango.getNangoCredentials.mockRejectedValueOnce(secret);
-  else nango.getNangoCredentials.mockResolvedValueOnce(step === "wrong" ? { apiKey: old.apiKey } : null);
-  expect(await save()).toEqual(failure(unconfirmed));
-  expect(write).toHaveBeenCalledTimes(step === "publish" ? 1 : 0);
-  expect(pointer()).toBeNull();
-  expect(connections.has("workspace")).toBe(false);
-  expect(await getConfiguredOpenAIConnection()).toBeNull();
-});
-
-it("disconnects a dialog connection if the new project cannot be saved", async () => {
-  const { save, write, connections, pointer, rows, oldRow } = rotation("dialog");
-  write.mockImplementationOnce(() => { throw secret; });
-  expect(await save()).toEqual(failure("The OpenAI settings could not be saved. OpenAI is disconnected. Save the key again."));
-  expect(rows.get("openai")).toEqual(oldRow);
-  expect(pointer()).toBeNull();
-  expect(connections.has("workspace")).toBe(false);
-  expect(await getConfiguredOpenAIConnection()).toBeNull();
-});
-
-it("keeps the connection if a settings-only write fails", async () => {
-  const { save, write, nango } = rotation();
-  write.mockImplementationOnce(() => { throw secret; });
-  expect(await save("")).toEqual({ banner: "error", error: "Unable to save the OpenAI settings." });
-  expect(nango.importNangoConnection).not.toHaveBeenCalled();
-  expect(nango.clearNangoConnectionRecords).not.toHaveBeenCalled();
-  expect(await getConfiguredOpenAIConnection()).toMatchObject(old);
-});
-
-function delayStep(step: string, nango: ReturnType<typeof rotation>["nango"]) {
-  const wait = gate();
-  const entered = gate();
-  const delay = () => {
-    entered.release();
-    return wait.pending;
-  };
-  const publish = nango.saveNangoConnectionRecord.getMockImplementation()!;
-  const put = nango.importNangoConnection.getMockImplementation()!;
-  const drop = nango.deleteNangoConnectionStrict.getMockImplementation()!;
-  if (step === "ensure") nango.ensureNangoIntegration.mockImplementationOnce(async () => {
-    await delay();
-    return {};
-  });
-  if (step === "import") nango.importNangoConnection.mockImplementationOnce(async input => {
-    await delay();
-    await put(input);
-  });
-  if (step === "readback") nango.getNangoCredentials.mockImplementationOnce(async () => {
-    await delay();
-    return { apiKey: newKey };
-  });
-  if (step === "publish") nango.saveNangoConnectionRecord.mockImplementationOnce(async (name, record) => {
-    await delay();
-    await publish(name, record);
-  });
-  if (step === "delete") nango.deleteNangoConnectionStrict.mockImplementationOnce(async (name, id) => {
-    await delay();
-    await drop(name, id);
-  });
-  return { entered: entered.pending, release: wait.release };
-}
-
-it("stops after a late ensure and cleans up before releasing the queue", async () => {
-  vi.useFakeTimers();
-  const { save, nango, connections, pointer } = rotation();
-  const wait = delayStep("ensure", nango);
-  const saved = save();
-  await wait.entered;
-  await vi.advanceTimersByTimeAsync(30_000);
-  expect(await saved).toEqual(failure(unconfirmed));
-  wait.release();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(nango.importNangoConnection).not.toHaveBeenCalled();
-  expect(connections.size).toBe(0);
-  expect(pointer()).toBeNull();
-});
-
-for (const step of ["import", "readback", "publish"]) {
-  it.each(["late", "never"])("bounds " + step + " that answers %s and owns cleanup until it ends", async mode => {
-    vi.useFakeTimers();
-    const { save, nango, connections, pointer, write } = rotation();
-    const wait = delayStep(step, nango);
-    const saved = save();
-    await wait.entered;
-    const read = expect(getConfiguredOpenAIConnection()).rejects.toThrow(unreadable);
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(await saved).toEqual(failure(unconfirmed));
-    await read;
-    expect(nango.deleteNangoConnectionStrict).not.toHaveBeenCalled();
-    const next = save("third");
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(await next).toEqual(failure("Another change to the OpenAI connection is still running. Nothing was changed. Try again."));
-    if (mode === "never") return;
-    wait.release();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(pointer()).toBeNull();
-    expect(connections.size).toBe(0);
-    expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
-    expect(write).toHaveBeenCalledTimes(step === "publish" ? 1 : 0);
-    if (step === "import") expect(nango.getNangoCredentials).not.toHaveBeenCalled();
-  });
-}
-
-it.each(["import", "publish"])("disconnect wins during %s", async step => {
-  const { save, clear, nango, pointer, connections } = rotation("dialog");
-  const wait = delayStep(step, nango);
-  const saved = save();
-  await wait.entered;
-  const cleared = clear({});
-  await vi.waitFor(() => expect(pointer()).toBeNull());
-  wait.release();
-  expect(await saved).toEqual(failure("The OpenAI connection was removed meanwhile. Nothing was saved."));
-  expect(await cleared).toEqual({ banner: "cleared" });
-  expect(pointer()).toBeNull();
-  expect(connections.size).toBe(0);
-});
-
-it("deletes both ids even when the row cannot be cleared", async () => {
-  const { clear, connections, write, pointer } = rotation("dialog");
-  connections.set("workspace", "leftover");
-  write.mockImplementationOnce(() => { throw secret; });
-  expect(await clear({})).toEqual(failure(removalError));
-  expect(pointer()).toBeNull();
-  expect(connections.size).toBe(0);
-});
-
-it.each(["reject", "timeout"])("stops at a failed local disconnect (%s)", async mode => {
-  vi.useFakeTimers();
-  const { nango, clear, write } = rotation();
-  if (mode === "reject") nango.clearNangoConnectionRecords.mockRejectedValueOnce(secret);
-  else nango.clearNangoConnectionRecords.mockReturnValueOnce(new Promise(() => {}));
-  const cleared = clear({});
-  await vi.advanceTimersByTimeAsync(5_000);
-  expect(await cleared).toEqual(failure(removalError));
-  expect(write).not.toHaveBeenCalled();
-  expect(nango.deleteNangoConnectionStrict).not.toHaveBeenCalled();
-});
-
-it.each(["late", "reject", "never"])("disconnects locally first when deletion answers %s", async mode => {
-  vi.useFakeTimers();
-  const { clear, save, nango, pointer } = rotation();
-  if (mode === "reject") nango.deleteNangoConnectionStrict.mockRejectedValueOnce(secret);
-  const wait = mode === "reject" ? null : delayStep("delete", nango);
-  const cleared = clear({});
-  await vi.advanceTimersByTimeAsync(5_000);
-  expect(await cleared).toEqual(failure(warning));
-  expect(pointer()).toBeNull();
-  expect(readOpenAIConnection()?.lastValidatedAt).toBeUndefined();
-  if (mode !== "late") return;
-  const saved = save();
-  await vi.advanceTimersByTimeAsync(1_000);
-  expect(nango.importNangoConnection).not.toHaveBeenCalled();
-  wait!.release();
-  expect(await saved).toEqual({ banner: "saved" });
-  expect(await getConfiguredOpenAIConnection()).toMatchObject(fresh);
-});
-
-it("skips deletion without a pointer or a configured service", async () => {
-  const { nango, clear } = rotation();
-  await nango.clearNangoConnectionRecords();
-  nango.isNangoConfigured.mockReturnValue(false);
-  expect(await clear({})).toEqual({ banner: "cleared" });
-  expect(nango.deleteNangoConnectionStrict).not.toHaveBeenCalled();
-});
-
-it.each(["clear", "delete"])("tries both cleanup calls even when %s rejects", async step => {
-  const { save, nango } = rotation();
-  nango.getNangoCredentials.mockResolvedValueOnce(null);
-  if (step === "clear") nango.clearNangoConnectionRecords.mockRejectedValueOnce(secret);
-  else nango.deleteNangoConnectionStrict.mockRejectedValueOnce(secret);
-  expect(await save()).toEqual(failure(unconfirmed));
-  expect(nango.clearNangoConnectionRecords).toHaveBeenCalledOnce();
-  expect(nango.deleteNangoConnectionStrict).toHaveBeenCalledWith("cinatra-openai", "workspace");
+it("does not echo a key pasted into a model field", async () => {
+  const s = setup();
+  expect(await s.save({ ...fresh, defaultModel: fresh.apiKey })).toEqual(
+    failure("Unable to validate the OpenAI API connection."),
+  );
+  await s.check(old, [old.apiKey]);
 });
