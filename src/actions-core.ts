@@ -59,6 +59,8 @@ function changeConnection<T>(change: () => Promise<T>, errorRedirectTo?: string)
   return result;
 }
 
+const UNVALIDATED_MESSAGE = "Unable to validate the OpenAI API connection.";
+
 const openAIConnectionSchema = z.object({
   apiKey: z.string().optional(),
   projectId: z.string().optional(),
@@ -96,29 +98,29 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const submittedModel = parsed.defaultModel === LATEST_MODEL_OPTION ? "" : parsed.defaultModel || undefined;
     const newModel = submittedModel === (existing?.defaultModel ?? "") ? undefined : submittedModel;
 
-    // Bypass the cache for both reads. An unreadable key can still be replaced.
+    // Bypass the cache for both reads. An unreadable key can still be replaced. The error of
+    // the service stays out, because it can quote the key.
     const savedKey = async () => {
       try {
         return (await getConfiguredOpenAIConnection(undefined, { forceRefresh: true }))?.apiKey;
-      } catch (error) {
+      } catch {
         if (apiKey) return undefined;
-        throw error;
+        redirect(`${errorRedirectTo}error=${encodeURIComponent(UNVALIDATED_MESSAGE)}`);
       }
     };
     // Another person can change the connection while this save works with the one it
     // read. The key, the project and the organization count together, because the list
-    // of models is theirs. A connection that already is what this save writes is fine.
-    // Without a readable key, the time of the last save tells whether another one came in between.
+    // of models is theirs. The time of the last save shows a save that ended during the
+    // first read of the key. A connection that already is what this save writes is fine.
     const scopeOf = (...scope: Array<string | undefined>) => JSON.stringify(scope.map((part) => part || ""));
-    const savedScope = (key: string | undefined, row: typeof existing) =>
-      scopeOf(key, row?.projectId, row?.organizationId, key ? undefined : row?.lastValidatedAt);
     const refuseWhenReplaced = async (keyAtStart: string | undefined) => {
       const key = await savedKey();
-      const current = savedScope(key, readOpenAIConnection());
-      if (
-        current !== savedScope(keyAtStart, existing) &&
-        current !== scopeOf(apiKey || keyAtStart, projectId, organizationId, undefined)
-      ) {
+      const row = readOpenAIConnection();
+      const current = scopeOf(key, row?.projectId, row?.organizationId);
+      const unchanged =
+        row?.lastValidatedAt === existing?.lastValidatedAt &&
+        current === scopeOf(keyAtStart, existing?.projectId, existing?.organizationId);
+      if (!unchanged && current !== scopeOf(apiKey || keyAtStart, projectId, organizationId)) {
         redirect(`${errorRedirectTo}error=${encodeURIComponent(CONNECTION_REPLACED_MESSAGE)}`);
       }
     };
@@ -143,7 +145,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     } catch (error) {
       // Our own words only: another text can quote the key, and an address is kept in logs.
       const message =
-        error instanceof ModelListError ? error.message : "Unable to validate the OpenAI API connection.";
+        error instanceof ModelListError ? error.message : UNVALIDATED_MESSAGE;
       redirect(`${errorRedirectTo}error=${encodeURIComponent(message)}`);
     }
 
@@ -151,9 +153,13 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
       redirect(`${errorRedirectTo}error=${encodeURIComponent(modelNotListedMessage(newModel))}`);
     }
 
+    if (!apiKey && !keyAtStart) {
+      redirect(`${errorRedirectTo}error=${encodeURIComponent("Connect OpenAI before saving the OpenAI settings.")}`);
+    }
+
     await changeConnection(async () => {
+      await refuseWhenReplaced(keyAtStart);
       if (apiKey) {
-        await refuseWhenReplaced(keyAtStart);
         try {
           await syncOpenAIConnectionToNango({ apiKey, projectId, organizationId });
         } catch (error) {
@@ -168,21 +174,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
         }
       }
 
-      const configuredConnection = await getConfiguredOpenAIConnection({
-        ...existing,
-        apiKey: apiKey || keyAtStart,
-        projectId,
-        organizationId,
-        serviceTier: parsed.serviceTier || defaultServiceTier,
-      });
-
-      if (!configuredConnection?.apiKey) {
-        redirect(`${errorRedirectTo}error=${encodeURIComponent("Connect OpenAI before saving the OpenAI settings.")}`);
-      }
-
-      // Right before the write: from here on nothing is waited for.
-      if (!apiKey) await refuseWhenReplaced(keyAtStart);
-
+      // From here on nothing is waited for before the write.
       updateOpenAIConnection({
         projectId,
         organizationId,

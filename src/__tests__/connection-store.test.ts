@@ -105,13 +105,10 @@ async function heldRotation() {
   let release!: () => void;
   const reading = new Promise<void>(resolve => { signalRead = resolve; });
   const released = new Promise<void>(resolve => { release = resolve; });
-  // Hold the read after verification, before the row is written.
+  // Hold the save after verification, before the row is written.
   host.nango.saveNangoConnectionRecord.mockImplementationOnce(async () => {
-    host.nango.getNangoCredentials.mockImplementationOnce(async () => {
-      signalRead();
-      await released;
-      return { apiKey: newKey };
-    });
+    signalRead();
+    await released;
   });
   const first = host.save();
   await reading;
@@ -224,6 +221,38 @@ it("refuses when another save came between two failed reads of the former key", 
   });
   expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
   expect(await requestAuthorization()).toBe("Bearer other-key");
+});
+
+it.each([newKey, ""])("refuses when another save ended during the first read of the key (new key %j)", async (input) => {
+  const { save, nango, requestAuthorization } = rotation();
+  nango.getNangoCredentials.mockImplementationOnce(async () => {
+    expect(await save("other-key", "old-project")).toEqual({ banner: "saved" });
+    return { apiKey: "other-key" };
+  });
+  // A project of its own, or the save without a key would write what is there already.
+  expect(await save(input, input ? "old-project" : "new-project")).toMatchObject({
+    banner: "error", error: expect.stringMatching(/changed meanwhile/),
+  });
+  expect(readOpenAIConnection()?.projectId).toBe("old-project");
+  expect(await requestAuthorization()).toBe("Bearer other-key");
+});
+
+it.each([1, 2])("a save without a key shows only our own words when read %i of the key fails", async (read) => {
+  const { save, write, nango } = rotation();
+  if (read === 2) nango.getNangoCredentials.mockResolvedValueOnce({ apiKey: "old-key" });
+  nango.getNangoCredentials.mockRejectedValueOnce(new Error("Cannot read old-key"));
+  const message = "Unable to validate the OpenAI API connection.";
+  expect(await save("")).toEqual({ banner: "error", error: message, message });
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("reads the key no more once the service has confirmed the new one", async () => {
+  const { save, nango } = rotation();
+  nango.saveNangoConnectionRecord.mockImplementationOnce(async () => {
+    nango.getNangoCredentials.mockRejectedValue(new Error(`Cannot read ${newKey}`));
+  });
+  expect(await save()).toEqual({ banner: "saved" });
+  expect(readOpenAIConnection()?.projectId).toBe("new-project");
 });
 
 it.each([
