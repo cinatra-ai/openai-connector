@@ -1,4 +1,3 @@
-// The connector owns the connection row. The host provides storage and key sealing.
 // Separate server bundles share the registered services through a global symbol.
 
 export type SealedSecret = { ciphertext: string; iv: string };
@@ -10,11 +9,6 @@ export type SealedSecret = { ciphertext: string; iv: string };
  * impls at boot. Keys are literal-scoped to this connector's slug so an invalid
  * key can't compile here. Returns stay permissive (`unknown`); the connector reads
  * credentials defensively at the call site.
- *
- * Differs from gemini's capability in two ways: (1) `importConnection` accepts an
- * optional `connectorKey` + `metadata` (openai PASSES `connectorKey:"openai"` and
- * metadata; gemini omits both); (2) it exposes two render-helpers — `getStatus`
- * and `getFrontendConfig` — that the openai settings page reads.
  */
 export interface OpenAINangoCapability {
   /** True when the workspace has Nango configured (credentials present). */
@@ -30,29 +24,16 @@ export interface OpenAINangoCapability {
     providerConfigKey: string;
     displayName?: string;
   }): Promise<unknown>;
-  /** Upsert a connection record by (providerConfigKey, connectionId). openai
-   *  now OMITS `connectorKey` so the cinatra-side pointer is NOT auto-saved
-   *  before the readback verification (the pointer is saved via
-   *  `saveConnectionRecord` only after the readback compare passes). */
   importConnection(input: {
-    connectorKey?: string;
     providerConfigKey: string;
     connectionId: string;
     credentials: { type: string; apiKey: string };
-    metadata?: Record<string, unknown>;
   }): Promise<unknown>;
-  /** Read back the stored credentials. forceRefresh bypasses Nango's cache so
-   *  write-then-read-back verification reads the just-written credential. */
   getCredentials(
     providerConfigKey: string,
     connectionId: string,
     opts?: { forceRefresh?: boolean },
   ): Promise<unknown>;
-  /** Persist the cinatra-side pointer row AFTER a verified readback.
-   *  `{ multiple: false }` enforces a single workspace-wide credential. The
-   *  pointer is the "verified + committed" signal `getConfiguredOpenAIAPIKey`
-   *  gates its Nango read on, so it must never be written before the readback
-   *  compare passes. */
   saveConnectionRecord(
     connectorKey: "openai",
     record: {
@@ -81,7 +62,6 @@ export interface OpenAIConnectorDeps {
   // connector_config (raw connectorId key)
   readConnectorConfigFromDatabase: <T>(connectorId: string, fallback: T) => T;
   writeConnectorConfigToDatabase: (connectorId: string, value: unknown) => void;
-  encryptSecret: (plaintext: string, aad?: string) => SealedSecret;
   decryptSecret: (secret: SealedSecret, aad?: string) => string;
   // misc host singletons
   isAppDevelopmentMode: () => boolean;

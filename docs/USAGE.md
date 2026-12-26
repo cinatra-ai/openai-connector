@@ -49,7 +49,7 @@ Settings are saved via **Settings → LLM → OpenAI** in the platform UI. The c
 
 ### Nango credential storage
 
-If your Cinatra instance has Nango configured, the connector stores and retrieves the API key through Nango rather than directly in the database. The connector handles this transparently — the settings UI is the same either way.
+Configure Nango before saving a key. Each new key gets a new connection ID in Nango. The connector stores the project, organization and other settings locally. If the import fails, the previous connection stays in use. Leave the key blank to change settings only.
 
 ## Usage
 

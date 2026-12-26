@@ -71,7 +71,6 @@ type HostConnectorConfigShape = {
   write(connectorId: string, value: unknown): void;
 };
 type HostSecretsCodecShape = {
-  encryptSecret: OpenAIConnectorDeps["encryptSecret"];
   decryptSecret: OpenAIConnectorDeps["decryptSecret"];
 };
 type HostRuntimeModeShape = { isDevelopment(): boolean };
@@ -117,7 +116,6 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
     readConnectorConfigFromDatabase: <T,>(connectorId: string, fallback: T): T =>
       config().read(connectorId, fallback),
     writeConnectorConfigToDatabase: (connectorId, value) => config().write(connectorId, value),
-    encryptSecret: (plaintext, aad) => codec().encryptSecret(plaintext, aad),
     decryptSecret: (secret, aad) => codec().decryptSecret(secret, aad),
     isAppDevelopmentMode: () => runtimeMode().isDevelopment(),
     createNotification: (input) => notifications().create(input),

@@ -46,18 +46,20 @@ export class ModelListError extends Error {
   }
 }
 
+export function modelListFailure(status?: number): string {
+  if (status === undefined) return "OpenAI's model list could not be read. Try again later.";
+  return `OpenAI refused to list its models (HTTP ${status}). ` +
+    (status === 401 || status === 403
+      ? "Check the API key, the project and the organization."
+      : "Try again later.");
+}
+
 /** The ids of an answer of OpenAI's model list. An answer that is no readable list, that
  *  names no model or that holds a blank id is an error: it says nothing about the models
  *  of the key. */
 async function modelIdsOf(response: Response): Promise<string[]> {
   if (!response.ok) {
-    throw new ModelListError(
-      `OpenAI refused to list its models (HTTP ${response.status}). ` +
-        (response.status === 401 || response.status === 403
-          ? "Check the API key, the project and the organization."
-          : "Try again later."),
-      response.status,
-    );
+    throw new ModelListError(modelListFailure(response.status), response.status);
   }
   const { data } = (await response.json()) as { data: Array<{ id: string }> };
   const ids = data.map(({ id }) => id.trim());
@@ -93,7 +95,7 @@ async function readOnce(latest: Latest, request: ListRequest): Promise<string[]>
     );
     throw error instanceof ModelListError
       ? error
-      : new ModelListError("OpenAI's model list could not be read. Try again later.");
+      : new ModelListError(modelListFailure());
   } finally {
     latest.readAt = performance.now();
     latest.reading = null;

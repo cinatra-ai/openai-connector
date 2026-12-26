@@ -14,16 +14,6 @@ function isSealedSecret(value: unknown): value is SealedSecret {
   return isRecord(value) && typeof value.ciphertext === "string" && typeof value.iv === "string";
 }
 
-function requireSealedKey(value: unknown): SealedSecret {
-  if (!isSealedSecret(value)) throw new TypeError("Expected a sealed OpenAI key.");
-  return value;
-}
-
-export function sealOpenAIKey(apiKey: string): SealedSecret {
-  return requireSealedKey(getOpenAIDeps().encryptSecret(apiKey, KEY_AAD));
-}
-
-// Keep the sealed key and unset preferences intact across unrelated writes.
 function readRow(): StoredConnection | null {
   const value = getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(ROW_ID, null);
   if (!isRecord(value)) return null;
@@ -73,7 +63,7 @@ export function readOpenAIConnection(): OpenAIConnection | null {
 export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   const deps = getOpenAIDeps();
   const row = readRow() ?? {};
-  if (input.sealedApiKey !== undefined) row.apiKey = requireSealedKey(input.sealedApiKey);
+  delete row.apiKey;
   for (const field of ["projectId", "organizationId", "defaultModel"] as const) {
     if (input[field] !== undefined) row[field] = input[field];
   }
