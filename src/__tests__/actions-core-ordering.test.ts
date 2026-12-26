@@ -42,7 +42,12 @@ import {
   type OpenAIConnectorDeps,
 } from "../deps";
 
-const updateOpenAIConnection = vi.fn(async () => {});
+const updateOpenAIConnection = vi.hoisted(() => vi.fn());
+vi.mock("../connection-store", () => ({
+  readOpenAIConnection: () => stored,
+  sealOpenAIKey: (key: string) => ({ ciphertext: `sealed-${key}`, iv: "iv" }),
+  updateOpenAIConnection,
+}));
 // Typed param (the deps contract's own notification payload) so
 // `.mock.calls[0][0]` is well-typed under strict tsc — a zero-arg `vi.fn` gives
 // `calls` the element type `[]`, and indexing that is TS2493 even through `?.`.
@@ -56,8 +61,6 @@ let stored: { apiKey?: string; projectId?: string };
 function installDeps() {
   stored = {};
   const deps = {
-    readOpenAIConnection: () => stored,
-    updateOpenAIConnection,
     createNotification,
     nango: {
       isConfigured: () => true,
@@ -252,7 +255,9 @@ describe("saveConnection — validate-before-persist ordering", () => {
     await expect(actions.saveConnection(formData({ apiKey: "sk-x", projectId: "proj_1" }))).rejects.toMatchObject({
       redirectUrl: "/configuration/llm",
     });
-    expect(updateOpenAIConnection).toHaveBeenCalledWith(expect.objectContaining({ apiKey: "sk-x", projectId: "proj_1" }));
+    expect(updateOpenAIConnection).toHaveBeenCalledWith(expect.objectContaining({
+      sealedApiKey: { ciphertext: "sealed-sk-x", iv: "iv" }, projectId: "proj_1",
+    }));
   });
 
   it("on success, validation runs first, the Nango pointer is committed BEFORE the DB update", async () => {

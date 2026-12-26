@@ -13,7 +13,8 @@
 
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { getOpenAIDeps } from "./deps";
+import { getOpenAIDeps, type SealedSecret } from "./deps";
+import { clearOpenAIConnection, readOpenAIConnection, sealOpenAIKey, updateOpenAIConnection } from "./connection-store";
 import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
@@ -40,7 +41,7 @@ export type OpenAIManageGuard = () => Promise<void>;
 const DEGRADED_PATH_BUDGET_MS = 5_000;
 
 /**
- * Await `work` for at most {@link DEGRADED_PATH_BUDGET_MS}, REJECTING with
+ * Await `work` for at most `budgetMs` (default {@link DEGRADED_PATH_BUDGET_MS}), REJECTING with
  * `timeoutReason` if the budget expires (cinatra#2094 F9, codex round 2).
  *
  * Rejecting is the safe default: the pointer clear treats a timeout as a FAILED
@@ -48,18 +49,34 @@ const DEGRADED_PATH_BUDGET_MS = 5_000;
  * so explicitly with its own `.catch()`. The timer is ALWAYS cleared, so work that
  * answers promptly leaves no pending handle behind on the server.
  */
-async function withBudget<T>(work: Promise<T>, timeoutReason: string): Promise<T> {
+async function withBudget<T>(work: Promise<T>, timeoutReason: string, budgetMs = DEGRADED_PATH_BUDGET_MS): Promise<T> {
   let budget: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       work,
       new Promise<never>((_resolve, reject) => {
-        budget = setTimeout(() => reject(new Error(timeoutReason)), DEGRADED_PATH_BUDGET_MS);
+        budget = setTimeout(() => reject(new Error(timeoutReason)), budgetMs);
       }),
     ]);
   } finally {
     if (budget !== undefined) clearTimeout(budget);
   }
+}
+
+// All bundles share this chain in one process. It does not lock across processes.
+const changeChain = Symbol.for("@cinatra-ai/openai-connector:connectionChanges");
+const changeTimeout = "Another change to the OpenAI connection is still running. Nothing was changed. Try again.";
+
+function changeConnection<T>(change: () => Promise<T>, errorRedirectTo?: string): Promise<T> {
+  const shared = globalThis as typeof globalThis & { [changeChain]?: Promise<void> };
+  const previous = shared[changeChain] ?? Promise.resolve();
+  const result = withBudget(previous, changeTimeout, 30_000).then(change, error => {
+    if (errorRedirectTo) redirect(`${errorRedirectTo}error=${encodeURIComponent(changeTimeout)}`);
+    throw error;
+  });
+  // A timed out caller leaves, but the next change still waits for the running one.
+  shared[changeChain] = Promise.allSettled([previous, result]).then(() => {});
+  return result;
 }
 
 const openAIConnectionSchema = z.object({
@@ -87,10 +104,10 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const redirectTo = rawRedirect.startsWith("/") ? rawRedirect : "/configuration/llm";
     const errorRedirectTo = redirectTo.startsWith("/setup") ? "/setup/ai?" : "/configuration/llm?modal=openai&";
 
-    const existing = getOpenAIDeps().readOpenAIConnection();
+    const existing = readOpenAIConnection();
     const defaultServiceTier = getDefaultOpenAIServiceTier();
     const apiKey = parsed.apiKey?.trim();
-    // The project and the organization the save ends with: the host store keeps the
+    // The project and the organization the save ends with: the store keeps the
     // saved one when none is given, so the list is read for that one as well.
     const projectId = parsed.projectId || existing?.projectId || undefined;
     const organizationId = parsed.organizationId || existing?.organizationId || undefined;
@@ -104,7 +121,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     // not ask the service, which can be out of reach.
     const savedKey = async () =>
       apiKey
-        ? getOpenAIDeps().readOpenAIConnection()?.apiKey
+        ? readOpenAIConnection()?.apiKey
         : // Past the cache, which can hold a key that was replaced.
           (await getConfiguredOpenAIConnection(undefined, { forceRefresh: true }))?.apiKey;
     // Another person can change the connection while this save works with the one it
@@ -113,7 +130,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const scopeOf = (...scope: Array<string | undefined>) => JSON.stringify(scope.map((part) => part || ""));
     const refuseWhenReplaced = async (keyAtStart: string | undefined) => {
       const key = await savedKey();
-      const row = getOpenAIDeps().readOpenAIConnection();
+      const row = readOpenAIConnection();
       const current = scopeOf(key, row?.projectId, row?.organizationId);
       if (
         current !== scopeOf(keyAtStart, existing?.projectId, existing?.organizationId) &&
@@ -150,134 +167,145 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     if (newModel && !availableModels.includes(newModel)) {
       redirect(`${errorRedirectTo}error=${encodeURIComponent(modelNotListedMessage(newModel))}`);
     }
-    // Before the new key reaches the connection service: from there on this save writes
-    // the whole connection it checked.
-    if (apiKey) await refuseWhenReplaced(keyAtStart);
 
-    // Only NOW persist a new key to Nango — verify-before-persist: the sync
-    // imports WITHOUT the auto-pointer, readback-verifies, and commits the
-    // pointer only on a match.
-    //
-    // WHAT A SYNC FAILURE MAY AND MAY NOT DO (cinatra#2094 F9).
-    //
-    // This used to error-redirect and PREVENT the DB write. That bricked the
-    // save outright — and the S7 acceptance walked into it: the wizard's OpenAI
-    // key could not be saved at all, landing on `/setup/ai?error=read%20ECONNRESET`
-    // while the very same key returned HTTP 200 from `curl` seconds earlier. The
-    // egress ledger for that run shows why the two disagree: the OpenAI
-    // validation above DID succeed (`GET /v1/models → 200`) and the reset came
-    // from the NEXT hop — the connection service — which `curl` never touches.
-    // So the form path was hard-gated on a SECOND service being reachable, and
-    // the operator was handed a bare transport string that pointed at the wrong
-    // one. That is the transport difference, and it is a product defect on the
-    // happy path of a fresh install: the connection service is configured from
-    // the environment long before the wizard's own Connections step runs.
-    //
-    // The incoherence is sharper than "it fails": when the connection service is
-    // merely ABSENT this save SUCCEEDS (the `isConfigured()` guard below skips
-    // the sync and the credential persists to the DB store — the shipped,
-    // deliberate tolerance). A configured-but-UNREACHABLE service was therefore
-    // treated as strictly WORSE than none at all.
-    //
-    // The property that actually has to hold is NOT "the DB write is prevented"
-    // — it is "no UNVERIFIED credential is reachable". The read path
-    // (`getConfiguredOpenAIAPIKey`) is gated on the LOCAL POINTER, which is the
-    // "verified + committed" signal and is written only on a readback match. So a
-    // failed sync is made safe by NEUTRALIZING THE POINTER, not by discarding a
-    // credential this action already validated live against OpenAI.
-    //
-    // Hence, on any sync failure:
-    //   1. clear the LOCAL pointer. This is a local write, so it still works when
-    //      the remote service is unreachable — and it is the whole read gate. If
-    //      it FAILS, we fail closed and refuse the save: an unverified credential
-    //      could otherwise stay resolvable through a pointer left from an earlier
-    //      rotation.
-    //   2. best-effort delete the remote connection (with the pointer gone, the
-    //      deterministic keys are the ones the import used). An unreachable
-    //      service cannot be reached to clean up; the orphan is unreferenced and
-    //      unreachable, which is the honest outcome, not a security hole.
-    //   3. persist the DB-backed credential and REPORT the degradation. The
-    //      resulting row is exactly the state a successful save leaves minus the
-    //      pointer — the S7 run proved that state completes provider readiness.
-    let connectionServiceSyncFailure: string | null = null;
-    if (apiKey && getOpenAIDeps().nango.isConfigured()) {
-      try {
-        await syncOpenAIConnectionToNango({
-          apiKey,
-          projectId,
-          organizationId,
-        });
-      } catch (error) {
-        // SANITIZED before it reaches any sink (codex round 2). The reason comes
-        // from the connection service's own error, and `getNangoErrorMessage`
-        // PREFERS the server-supplied `response.data.error.message` — so it is
-        // attacker-influenced text that could echo the very key being saved.
-        const message = sanitizeConnectionServiceFailure(
-          error instanceof Error ? error.message : undefined,
-          apiKey,
-        );
-        // (1) FAIL-CLOSED on the READ PATH — never on the save. BOUNDED (codex
-        // round 2): this is a local store write, but it is still an await on a host
-        // port, and an un-bounded one here would let a wedged config store hang the
-        // save that this whole change exists to un-brick. A timeout is treated as a
-        // FAILED clear — i.e. it fails closed, exactly like a throw.
+    const connectionServiceSyncFailure = await changeConnection(async () => {
+      let sealedApiKey: SealedSecret | undefined;
+      if (apiKey) {
+        await refuseWhenReplaced(keyAtStart);
         try {
-          await withBudget(
-            getOpenAIDeps().nango.clearConnectionRecords("openai"),
-            "the connection-service pointer clear did not complete",
-          );
+          sealedApiKey = sealOpenAIKey(apiKey);
         } catch {
-          redirect(
-            `${errorRedirectTo}error=${encodeURIComponent(
-              "The OpenAI key was validated but could not be saved: the stored connection-service pointer could not be cleared, so an unverified credential might still resolve. Nothing was changed — retry.",
-            )}`,
-          );
+          const message = "The OpenAI API key could not be stored. Nothing was changed.";
+          redirect(`${errorRedirectTo}error=${encodeURIComponent(message)}`);
         }
-        // (2) Best-effort remote cleanup, BOUNDED. A connection service that
-        // blackholes (accepts and never answers) would otherwise stall the save
-        // here for the client's whole timeout, after the pointer is already gone
-        // — i.e. the un-bricking would itself hang. The pointer clear above is
-        // what makes the credential unreachable; this is tidying, so it gets a
-        // short budget and its outcome is never load-bearing — so unlike the
-        // pointer clear above, exceeding the budget here is TOLERATED, not fatal.
-        await withBudget(
-          clearOpenAIConnectionFromNango(),
-          "the best-effort remote cleanup did not complete",
-        ).catch(() => null);
-        // (3) Continue to the DB-backed save, degraded and reported.
-        connectionServiceSyncFailure = message;
       }
-    }
 
-    const configuredConnection = await getConfiguredOpenAIConnection({
-      ...existing,
-      apiKey: apiKey || keyAtStart,
-      projectId,
-      organizationId,
-      serviceTier: parsed.serviceTier || defaultServiceTier,
-    });
+      // Only NOW persist a new key to Nango — verify-before-persist: the sync
+      // imports WITHOUT the auto-pointer, readback-verifies, and commits the
+      // pointer only on a match.
+      //
+      // WHAT A SYNC FAILURE MAY AND MAY NOT DO (cinatra#2094 F9).
+      //
+      // This used to error-redirect and PREVENT the DB write. That bricked the
+      // save outright — and the S7 acceptance walked into it: the wizard's OpenAI
+      // key could not be saved at all, landing on `/setup/ai?error=read%20ECONNRESET`
+      // while the very same key returned HTTP 200 from `curl` seconds earlier. The
+      // egress ledger for that run shows why the two disagree: the OpenAI
+      // validation above DID succeed (`GET /v1/models → 200`) and the reset came
+      // from the NEXT hop — the connection service — which `curl` never touches.
+      // So the form path was hard-gated on a SECOND service being reachable, and
+      // the operator was handed a bare transport string that pointed at the wrong
+      // one. That is the transport difference, and it is a product defect on the
+      // happy path of a fresh install: the connection service is configured from
+      // the environment long before the wizard's own Connections step runs.
+      //
+      // The incoherence is sharper than "it fails": when the connection service is
+      // merely ABSENT this save SUCCEEDS (the `isConfigured()` guard below skips
+      // the sync and the credential persists to the DB store — the shipped,
+      // deliberate tolerance). A configured-but-UNREACHABLE service was therefore
+      // treated as strictly WORSE than none at all.
+      //
+      // The property that actually has to hold is NOT "the DB write is prevented"
+      // — it is "no UNVERIFIED credential is reachable". The read path
+      // (`getConfiguredOpenAIAPIKey`) is gated on the LOCAL POINTER, which is the
+      // "verified + committed" signal and is written only on a readback match. So a
+      // failed sync is made safe by NEUTRALIZING THE POINTER, not by discarding a
+      // credential this action already validated live against OpenAI.
+      //
+      // Hence, on any sync failure:
+      //   1. clear the LOCAL pointer. This is a local write, so it still works when
+      //      the remote service is unreachable — and it is the whole read gate. If
+      //      it FAILS, we fail closed and refuse the save: an unverified credential
+      //      could otherwise stay resolvable through a pointer left from an earlier
+      //      rotation.
+      //   2. best-effort delete the remote connection (with the pointer gone, the
+      //      deterministic keys are the ones the import used). An unreachable
+      //      service cannot be reached to clean up; the orphan is unreferenced and
+      //      unreachable, which is the honest outcome, not a security hole.
+      //   3. persist the DB-backed credential and REPORT the degradation. The
+      //      resulting row is exactly the state a successful save leaves minus the
+      //      pointer — the S7 run proved that state completes provider readiness.
+      let syncFailure: string | null = null;
+      if (apiKey && getOpenAIDeps().nango.isConfigured()) {
+        try {
+          await syncOpenAIConnectionToNango({
+            apiKey,
+            projectId,
+            organizationId,
+          });
+        } catch (error) {
+          // SANITIZED before it reaches any sink (codex round 2). The reason comes
+          // from the connection service's own error, and `getNangoErrorMessage`
+          // PREFERS the server-supplied `response.data.error.message` — so it is
+          // attacker-influenced text that could echo the very key being saved.
+          const message = sanitizeConnectionServiceFailure(
+            error instanceof Error ? error.message : undefined,
+            apiKey,
+          );
+          // (1) FAIL-CLOSED on the READ PATH — never on the save. BOUNDED (codex
+          // round 2): this is a local store write, but it is still an await on a host
+          // port, and an un-bounded one here would let a wedged config store hang the
+          // save that this whole change exists to un-brick. A timeout is treated as a
+          // FAILED clear — i.e. it fails closed, exactly like a throw.
+          try {
+            await withBudget(
+              getOpenAIDeps().nango.clearConnectionRecords("openai"),
+              "the connection-service pointer clear did not complete",
+            );
+          } catch {
+            redirect(
+              `${errorRedirectTo}error=${encodeURIComponent(
+                "The OpenAI key was validated but could not be saved: the stored connection-service pointer could not be cleared, so an unverified credential might still resolve. Nothing was changed — retry.",
+              )}`,
+            );
+          }
+          // (2) Best-effort remote cleanup, BOUNDED. A connection service that
+          // blackholes (accepts and never answers) would otherwise stall the save
+          // here for the client's whole timeout, after the pointer is already gone
+          // — i.e. the un-bricking would itself hang. The pointer clear above is
+          // what makes the credential unreachable; this is tidying, so it gets a
+          // short budget and its outcome is never load-bearing — so unlike the
+          // pointer clear above, exceeding the budget here is TOLERATED, not fatal.
+          await withBudget(
+            clearOpenAIConnectionFromNango(),
+            "the best-effort remote cleanup did not complete",
+          ).catch(() => null);
+          // (3) Continue to the DB-backed save, degraded and reported.
+          syncFailure = message;
+        }
+      }
 
-    if (!configuredConnection?.apiKey) {
-      redirect(`${errorRedirectTo}error=${encodeURIComponent("Connect OpenAI before saving the OpenAI settings.")}`);
-    }
+      const configuredConnection = await getConfiguredOpenAIConnection({
+        ...existing,
+        apiKey: apiKey || keyAtStart,
+        projectId,
+        organizationId,
+        serviceTier: parsed.serviceTier || defaultServiceTier,
+      });
 
-    // Right before the write: from here on nothing is waited for.
-    if (!apiKey) await refuseWhenReplaced(keyAtStart);
+      if (!configuredConnection?.apiKey) {
+        redirect(`${errorRedirectTo}error=${encodeURIComponent("Connect OpenAI before saving the OpenAI settings.")}`);
+      }
 
-    await getOpenAIDeps().updateOpenAIConnection({
-      // Without a new key the host store keeps the one it holds.
-      apiKey: apiKey || undefined,
-      projectId,
-      organizationId,
-      serviceTier: parsed.serviceTier || defaultServiceTier,
-      // Empty means the latest model. A save that does not change the model writes the
-      // one stored now, so it never ends a choice, also one made while it ran.
-      defaultModel: newModel ?? getOpenAIDeps().readOpenAIConnection()?.defaultModel ?? "",
-      availableModels,
-      promptCachingEnabled: parsed.promptCachingEnabled !== undefined
-        ? parsed.promptCachingEnabled === "on" || parsed.promptCachingEnabled === "true"
-        : undefined,
-    });
+      // Right before the write: from here on nothing is waited for.
+      if (!apiKey) await refuseWhenReplaced(keyAtStart);
+
+      updateOpenAIConnection({
+        // Without a new key the store keeps the one it holds.
+        sealedApiKey,
+        projectId,
+        organizationId,
+        serviceTier: parsed.serviceTier || defaultServiceTier,
+        // Empty means the latest model. A save that does not change the model writes the
+        // one stored now, so it never ends a choice, also one made while it ran.
+        defaultModel: newModel ?? readOpenAIConnection()?.defaultModel ?? "",
+        availableModels,
+        promptCachingEnabled: parsed.promptCachingEnabled !== undefined
+          ? parsed.promptCachingEnabled === "on" || parsed.promptCachingEnabled === "true"
+          : undefined,
+      });
+      return syncFailure;
+    }, errorRedirectTo);
 
     // The save's OUTCOME is reported honestly, including when it is partial
     // (cinatra#2094 F9): the credential works and is stored, and the operator is
@@ -337,8 +365,10 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
 
   async function clearConnection(): Promise<void> {
     await requireManage();
-    await clearOpenAIConnectionFromNango().catch(() => null);
-    await getOpenAIDeps().clearOpenAIConnection();
+    await changeConnection(async () => {
+      await clearOpenAIConnectionFromNango().catch(() => null);
+      clearOpenAIConnection();
+    });
     redirect("/configuration/llm/initial-setup");
   }
 

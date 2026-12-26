@@ -70,12 +70,9 @@ type HostConnectorConfigShape = {
   read<T>(connectorId: string, fallback: T): T;
   write(connectorId: string, value: unknown): void;
 };
-type HostOpenAIConnectionShape = {
-  readRowFromDatabase: OpenAIConnectorDeps["readOpenAIConnectionFromDatabase"];
-  read: OpenAIConnectorDeps["readOpenAIConnection"];
-  update: OpenAIConnectorDeps["updateOpenAIConnection"];
-  clear: OpenAIConnectorDeps["clearOpenAIConnection"];
-  updateLoggingEnabled: OpenAIConnectorDeps["updateOpenAILoggingEnabled"];
+type HostSecretsCodecShape = {
+  encryptSecret: OpenAIConnectorDeps["encryptSecret"];
+  decryptSecret: OpenAIConnectorDeps["decryptSecret"];
 };
 type HostRuntimeModeShape = { isDevelopment(): boolean };
 type HostNotificationsShape = { create: OpenAIConnectorDeps["createNotification"] };
@@ -112,7 +109,7 @@ function nangoSystem(ctx: ExtensionHostContext): NangoSystemSurface {
  * resolution (probe-safe). */
 function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
   const config = () => hostService<HostConnectorConfigShape>(ctx, "@cinatra-ai/host:connector-config");
-  const connection = () => hostService<HostOpenAIConnectionShape>(ctx, "@cinatra-ai/host:openai-connection");
+  const codec = () => hostService<HostSecretsCodecShape>(ctx, "@cinatra-ai/host:secrets-codec");
   const runtimeMode = () => hostService<HostRuntimeModeShape>(ctx, "@cinatra-ai/host:runtime-mode");
   const notifications = () => hostService<HostNotificationsShape>(ctx, "@cinatra-ai/host:notifications");
   const nango = () => nangoSystem(ctx);
@@ -120,11 +117,8 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
     readConnectorConfigFromDatabase: <T,>(connectorId: string, fallback: T): T =>
       config().read(connectorId, fallback),
     writeConnectorConfigToDatabase: (connectorId, value) => config().write(connectorId, value),
-    readOpenAIConnectionFromDatabase: () => connection().readRowFromDatabase(),
-    readOpenAIConnection: () => connection().read(),
-    updateOpenAIConnection: (input) => connection().update(input),
-    clearOpenAIConnection: () => connection().clear(),
-    updateOpenAILoggingEnabled: (loggingEnabled) => connection().updateLoggingEnabled(loggingEnabled),
+    encryptSecret: (plaintext, aad) => codec().encryptSecret(plaintext, aad),
+    decryptSecret: (secret, aad) => codec().decryptSecret(secret, aad),
     isAppDevelopmentMode: () => runtimeMode().isDevelopment(),
     createNotification: (input) => notifications().create(input),
     // Host-owned capture (cinatra#981) — `ctx.logger.capture`/`captureDirectory`

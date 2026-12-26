@@ -101,20 +101,19 @@ async function startProcess() {
   vi.resetModules();
   const { register } = await import("../register");
   const actions: Record<string, (input: unknown) => Promise<unknown>> = {};
+  const codec = {
+    encryptSecret: (key: string) => ({ ciphertext: Buffer.from(key).toString("base64"), iv: "iv" }),
+    decryptSecret: ({ ciphertext }: { ciphertext: string }) => Buffer.from(ciphertext, "base64").toString(),
+  };
   const services: Record<string, unknown> = {
-    "@cinatra-ai/host:openai-connection": {
-      readRowFromDatabase: () => row,
-      read: () => row,
-      // Like the host's store: a missing value keeps the saved one.
-      update: async (input: Row) => {
-        const given = Object.entries(input).filter(([, value]) => value !== undefined);
-        row = { ...row, ...Object.fromEntries(given), lastValidatedAt: "now" };
-      },
-      clear: async () => {
-        row = { defaultModel: row.defaultModel };
+    "@cinatra-ai/host:secrets-codec": codec,
+    "@cinatra-ai/host:connector-config": {
+      read: () => row.apiKey === undefined ? row : { ...row, apiKey: codec.encryptSecret(row.apiKey) },
+      write: (_id: string, value: Omit<Row, "apiKey"> & { apiKey?: ReturnType<typeof codec.encryptSecret> }) => {
+        const { apiKey, ...settings } = value;
+        row = apiKey ? { ...settings, apiKey: codec.decryptSecret(apiKey) } : settings;
       },
     },
-    "@cinatra-ai/host:connector-config": {},
     "@cinatra-ai/host:notifications": { create: async () => {} },
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
     "@cinatra-ai/host:extension-action-guard": { require: async () => {} },

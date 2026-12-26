@@ -29,8 +29,7 @@ function bindDeps(opts: { loggingEnabled?: boolean; developmentMode?: boolean })
   const captureLog = vi.fn(async (_channel: string, _entry: CaptureEntry) => {});
   const captureLogDirectory = vi.fn((channel: string) => `/host-owned/logs/${channel}`);
   const deps = {
-    readOpenAIConnectionFromDatabase: vi.fn(() => ({ loggingEnabled: opts.loggingEnabled })),
-    readOpenAIConnection: vi.fn(() => ({ loggingEnabled: opts.loggingEnabled })),
+    readConnectorConfigFromDatabase: vi.fn(() => ({ loggingEnabled: opts.loggingEnabled })),
     isAppDevelopmentMode: vi.fn(() => opts.developmentMode ?? false),
     captureLog,
     captureLogDirectory,
