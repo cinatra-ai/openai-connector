@@ -3,8 +3,7 @@
 //     auto-pointer, forceRefresh readback-compares, and saves the pointer ONLY
 //     on match (throwing a token-free error otherwise);
 //   - pointer-gated read: getConfiguredOpenAIConnection never reads a Nango
-//     credential without a saved pointer (no deterministic fallback), and still
-//     resolves the validated DB copy when no pointer exists.
+//     credential without a saved pointer (no deterministic fallback).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -53,10 +52,7 @@ function makeDeps(opts: {
   };
 
   const deps = {
-    readConnectorConfigFromDatabase: vi.fn(() =>
-      dbRow?.apiKey ? { ...dbRow, apiKey: { ciphertext: "sealed", iv: "iv" } } : dbRow,
-    ),
-    decryptSecret: vi.fn(() => dbRow?.apiKey),
+    readConnectorConfigFromDatabase: vi.fn(() => dbRow),
     isAppDevelopmentMode: vi.fn(() => false),
     nango,
   } as unknown as OpenAIConnectorDeps;
@@ -159,7 +155,7 @@ describe("syncOpenAIConnectionToNango — verify-before-persist (finding 1)", ()
 });
 
 describe("getConfiguredOpenAIConnection — pointer-gated read (finding 1)", () => {
-  it("returns null when Nango is configured but there is NO saved pointer and no DB key — and never reads a credential", async () => {
+  it("returns null when Nango is configured but there is NO saved pointer — and never reads a credential", async () => {
     const { nango } = makeDeps({
       configured: true,
       savedConnection: null,
@@ -178,12 +174,13 @@ describe("getConfiguredOpenAIConnection — pointer-gated read (finding 1)", () 
       savedConnection: { providerConfigKey: "pck-1", connectionId: "cid-1" },
       credentials: { apiKey: "sk-live" },
     });
-    await expect(getConfiguredOpenAIConnection()).resolves.toMatchObject({ apiKey: "sk-live" });
+    await expect(getConfiguredOpenAIConnection({ apiKey: "sk-input" })).resolves.toMatchObject({ apiKey: "sk-live" });
     expect(nango.getCredentials).toHaveBeenCalledWith("pck-1", "cid-1", undefined);
   });
 
-  it("falls back to the validated DB-stored key when there is no Nango pointer", async () => {
+  it("uses only a caller-supplied key when there is no Nango pointer", async () => {
     makeDeps({ configured: true, savedConnection: null, dbRow: { apiKey: "sk-db" } });
-    await expect(getConfiguredOpenAIConnection()).resolves.toMatchObject({ apiKey: "sk-db" });
+    await expect(getConfiguredOpenAIConnection()).resolves.toBeNull();
+    await expect(getConfiguredOpenAIConnection({ apiKey: " sk-input " })).resolves.toMatchObject({ apiKey: "sk-input" });
   });
 });

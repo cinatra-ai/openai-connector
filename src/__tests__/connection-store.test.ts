@@ -2,11 +2,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   clearOpenAIConnection,
   readOpenAIConnection,
-  sealOpenAIKey,
   updateOpenAIConnection,
   updateOpenAILoggingEnabled,
 } from "../connection-store";
 import { _resetOpenAIDepsForTests } from "../deps";
+import { executeOpenAIResponsesRequest } from "../index";
 import { register } from "../register";
 
 vi.mock("next/navigation", () => ({
@@ -15,31 +15,30 @@ vi.mock("next/navigation", () => ({
   },
 }));
 
-const aad = "@cinatra-ai/openai-connector:apiKey";
-
 function activate(development = false, nango: object = { isNangoConfigured: () => false }) {
+  const fetch = vi.fn(async (url: string, _init: RequestInit) =>
+    url.endsWith("/models") ? Response.json({ data: [{ id: "gpt-6.3-astra" }] }) : Response.json({ output: [] }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  async function requestAuthorization() {
+    fetch.mockClear();
+    const response = await executeOpenAIResponsesRequest({ requestBody: {} });
+    if (!response) {
+      expect(fetch).not.toHaveBeenCalled();
+      return null;
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+    return new Headers(fetch.mock.calls[0][1].headers).get("Authorization");
+  }
   const notify = vi.fn(async () => {});
   const capture = vi.fn(async () => {});
   const rows = new Map<string, unknown>();
   const write = vi.fn((id: string, value: unknown) => { rows.set(id, value); });
-  const keys = new Map<string, string>();
-  const encryptSecret = vi.fn((key: string, context?: string) => {
-    expect(context).toBe(aad);
-    const ciphertext = String(keys.size + 1);
-    keys.set(ciphertext, key);
-    return { ciphertext, iv: "iv" };
-  });
-  const decryptSecret = vi.fn(({ ciphertext, iv }: { ciphertext: string; iv: string }, context?: string) => {
-    const key = keys.get(ciphertext);
-    if (!key || context !== aad || iv !== "iv") throw new Error("Cannot decrypt");
-    return key;
-  });
   const services: Record<string, unknown> = {
     "@cinatra-ai/host:connector-config": {
       read: (id: string, fallback: unknown) => rows.get(id) ?? fallback,
       write,
     },
-    "@cinatra-ai/host:secrets-codec": { encryptSecret, decryptSecret },
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => development },
     "@cinatra-ai/host:extension-action-guard": { require: async () => {} },
     "@cinatra-ai/host:notifications": { create: notify },
@@ -63,7 +62,7 @@ function activate(development = false, nango: object = { isNangoConfigured: () =
       },
     },
   } as never);
-  return { rows, write, notify, capture, keys, encryptSecret, decryptSecret, save, clear, surface };
+  return { rows, write, notify, capture, save, clear, surface, requestAuthorization };
 }
 
 afterEach(() => {
@@ -72,44 +71,32 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("saves through the registered action and reads the key through the provider", async () => {
-  const { save, surface, rows } = activate();
-  vi.stubGlobal("fetch", async () => Response.json({ data: [{ id: "gpt-5.5" }] }));
-  expect(await save({ apiKey: "fake-key" })).toEqual({ banner: "saved" });
-  expect(rows.get("openai")).toMatchObject({ apiKey: { ciphertext: "1", iv: "iv" } });
-  expect(JSON.stringify(rows.get("openai"))).not.toContain("fake-key");
-  expect(await surface.getConfiguredAPIKey()).toBe("fake-key");
-});
-
 const newKey = "sk-rotationMarker-secretSuffix";
 
-function rotation() {
-  let serviceKey = "old-key";
+function rotation(connected = true) {
+  let serviceKey = connected ? "old-key" : "";
   const pointer = { providerConfigKey: "cinatra-openai", connectionId: "workspace" };
   const nango = {
     isNangoConfigured: vi.fn(() => true),
     providerConfigKeys: { openai: pointer.providerConfigKey },
     connectionIds: { openai: pointer.connectionId },
-    getPrimarySavedNangoConnection: vi.fn(() => pointer),
+    getPrimarySavedNangoConnection: vi.fn(() => connected ? pointer : null),
     getNangoCredentials: vi.fn(async () => ({ apiKey: serviceKey })),
     ensureNangoIntegration: vi.fn(async () => ({})),
     importNangoConnection: vi.fn(async ({ credentials }: { credentials: { apiKey: string } }) => {
       serviceKey = credentials.apiKey;
     }),
-    saveNangoConnectionRecord: vi.fn(async () => {}),
-    clearNangoConnectionRecords: vi.fn(async () => {}),
+    saveNangoConnectionRecord: vi.fn(async () => { connected = true; }),
+    clearNangoConnectionRecords: vi.fn(async () => { connected = false; }),
     deleteNangoConnection: vi.fn(async () => { serviceKey = ""; }),
   };
   const host = activate(false, nango);
-  host.keys.set("1", serviceKey);
-  const oldRow = {
-    apiKey: { ciphertext: "1", iv: "iv" }, projectId: "old-project", defaultModel: "old-model",
+  if (connected) host.rows.set("openai", {
+    projectId: "old-project", defaultModel: "old-model",
     availableModels: ["old-model"], lastValidatedAt: "then", serviceTier: "flex",
-  };
-  host.rows.set("openai", oldRow);
-  vi.stubGlobal("fetch", async () => Response.json({ data: [{ id: "gpt-5.5" }] }));
+  });
   const save = (apiKey = newKey, projectId = "new-project") => host.save({ apiKey, projectId });
-  return { ...host, save, nango, oldBytes: JSON.stringify(oldRow) };
+  return { ...host, save, nango };
 }
 
 async function heldRotation() {
@@ -140,27 +127,29 @@ it("refuses a competing rotation and keeps the service key and row together", as
 
   expect(a).toEqual({ banner: "saved" });
   expect(await nango.getNangoCredentials()).toEqual({ apiKey: newKey });
-  expect(readOpenAIConnection()).toMatchObject({ apiKey: newKey, projectId: "new-project" });
+  expect(readOpenAIConnection()?.projectId).toBe("new-project");
   expect(b).toMatchObject({ banner: "error", error: expect.stringMatching(/changed meanwhile/) });
 });
 
-it("allows the next save after sealing fails", async () => {
-  const { save, encryptSecret } = rotation();
-  encryptSecret.mockImplementationOnce(() => { throw new Error("Cannot seal"); });
+it("allows the next save after an import fails", async () => {
+  const { save, nango, surface } = rotation();
+  nango.importNangoConnection.mockRejectedValueOnce(new Error("offline"));
   const [a, b] = await Promise.all([save(), save("other-key", "other-project")]);
-  expect(a).toMatchObject({ banner: "error", error: expect.stringMatching(/could not be stored/) });
+  expect(a).toMatchObject({ banner: "error" });
   expect(b).toEqual({ banner: "saved" });
-  expect(readOpenAIConnection()).toMatchObject({ apiKey: "other-key", projectId: "other-project" });
+  expect(await surface.getConfiguredAPIKey()).toBe("other-key");
+  expect(readOpenAIConnection()?.projectId).toBe("other-project");
 });
 
 it("disconnects after a pending rotation", async () => {
-  const { first, release, clear, nango, rows } = await heldRotation();
+  const { first, release, clear, nango, rows, requestAuthorization } = await heldRotation();
   const disconnect = clear({});
   await new Promise(resolve => setTimeout(resolve, 0));
   release();
   expect(await Promise.all([first, disconnect])).toEqual([{ banner: "saved" }, { banner: "cleared" }]);
   expect(await nango.getNangoCredentials()).toEqual({ apiKey: "" });
   expect(rows.get("openai")).not.toHaveProperty("apiKey");
+  expect(await requestAuthorization()).toBeNull();
 });
 
 it("drops a timed out save and keeps later changes behind the running save", async () => {
@@ -191,77 +180,77 @@ it("drops a timed out save and keeps later changes behind the running save", asy
     expect(writesWhileHeld).toBe(0);
     expect(write).toHaveBeenCalledTimes(2);
     expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
-    expect(readOpenAIConnection()?.apiKey).toBeUndefined();
+    expect(readOpenAIConnection()).not.toHaveProperty("apiKey");
     expect(await save()).toEqual({ banner: "saved" });
   } finally {
     vi.useRealTimers();
   }
 });
 
-it("refuses a rotation before contacting the service if sealing fails", async () => {
-  const { save, rows, write, oldBytes, encryptSecret, nango, notify, capture } = rotation();
-  const logs = (["debug", "log", "info", "warn", "error"] as const).map(method =>
-    vi.spyOn(console, method).mockImplementation(() => {}),
-  );
-  encryptSecret.mockImplementationOnce(key => { throw new Error(`Cannot seal ${key}`); });
-
-  const result = await save();
-  expect(encryptSecret).toHaveBeenCalledWith(newKey, aad);
-  expect(result).toMatchObject({ banner: "error", error: expect.stringMatching(/could not be stored.*nothing was changed/i) });
-  const output = [result, ...[...logs, capture, notify].flatMap(spy => spy.mock.calls.flat())];
-  expect(JSON.stringify(output, (_, value) => value instanceof Error ? value.message : value))
-    .not.toMatch(/sk-|rotationMarker|secretSuffix/);
-  expect(notify).not.toHaveBeenCalled();
-  for (const member of Object.values(nango)) {
-    if (typeof member === "function") expect(member).not.toHaveBeenCalled();
+it("uses the service after first save, rotation and blank submission, keeping every settings write key-free", async () => {
+  const { save, write, nango, surface, requestAuthorization } = rotation(false);
+  for (const [input, expected] of [["first-key", "first-key"], [newKey, newKey], ["", newKey]]) {
+    expect(await save(input)).toEqual({ banner: "saved" });
+    expect(await surface.getConfiguredAPIKey()).toBe(expected);
+    expect(await requestAuthorization()).toBe(`Bearer ${expected}`);
   }
-  expect(write).not.toHaveBeenCalled();
-  expect(JSON.stringify(rows.get("openai"))).toBe(oldBytes);
+  expect(nango.importNangoConnection).toHaveBeenCalledTimes(2);
+  expect(write).toHaveBeenCalledTimes(3);
+  for (const [id, settings] of write.mock.calls) {
+    expect(id).toBe("openai");
+    expect(settings).not.toHaveProperty("apiKey");
+    expect(JSON.stringify(settings)).not.toMatch(/first-key|rotationMarker/);
+  }
 });
 
-it("seals once before import and writes that seal on rotation", async () => {
-  const { save, rows, encryptSecret, nango } = rotation();
+it("can replace a former key that cannot be read at either comparison", async () => {
+  const { save, nango, requestAuthorization } = rotation();
+  const failure = new Error("Cannot read old-key");
+  nango.getNangoCredentials.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
   expect(await save()).toEqual({ banner: "saved" });
-  expect(encryptSecret).toHaveBeenCalledTimes(1);
-  expect(encryptSecret).toHaveBeenCalledWith(newKey, aad);
-  expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
-  expect(encryptSecret.mock.invocationCallOrder[0]).toBeLessThan(nango.importNangoConnection.mock.invocationCallOrder[0]);
-  expect(rows.get("openai")).toMatchObject({ apiKey: encryptSecret.mock.results[0].value, projectId: "new-project" });
-  expect(await nango.getNangoCredentials()).toEqual({ apiKey: newKey });
-  expect(nango.saveNangoConnectionRecord).toHaveBeenCalledTimes(1);
-});
-
-it("keeps the stored seal when the submitted key is blank", async () => {
-  const { save, rows, keys, encryptSecret } = activate();
-  keys.set("1", "old-key");
-  rows.set("openai", { apiKey: { ciphertext: "1", iv: "iv" } });
-  vi.stubGlobal("fetch", async () => Response.json({ data: [{ id: "gpt-5.5" }] }));
-  expect(await save({ apiKey: "" })).toEqual({ banner: "saved" });
-  expect(encryptSecret).not.toHaveBeenCalled();
-  expect(rows.get("openai")).toMatchObject({ apiKey: { ciphertext: "1", iv: "iv" } });
+  expect(await requestAuthorization()).toBe(`Bearer ${newKey}`);
 });
 
 it.each([
-  { readable: true, input: { sealedApiKey: undefined } },
-  { readable: false, input: { sealedApiKey: undefined } },
-  { readable: true, input: {} },
-])("keeps the seal untouched with %j", ({ readable, input }) => {
-  const { rows, keys, encryptSecret, decryptSecret } = activate();
-  updateOpenAIConnection({ sealedApiKey: sealOpenAIKey("fake"), defaultModel: "old" });
-  if (!readable) keys.clear();
-  const prior = rows.get("openai");
-  if (!prior || typeof prior !== "object") throw new Error("Missing row");
-  rows.set("openai", { ...prior, projectId: "fresh", lastValidatedAt: "old" });
-  updateOpenAIConnection({ ...input, defaultModel: "", projectId: undefined });
-  expect(decryptSecret).not.toHaveBeenCalled();
-  expect(encryptSecret).toHaveBeenCalledTimes(1);
-  expect(rows.get("openai")).toStrictEqual({
-    ...prior, projectId: "fresh", defaultModel: "", lastValidatedAt: expect.stringMatching(/^\d{4}-/),
+  ["unconfigured", "Configure the connection service first so OpenAI API requests can authenticate.", null],
+  ["import", "The connection service did not accept the credential copy.", "Bearer old-key"],
+  ["mismatch", "Nango credential verification failed: the readback value did not match the saved credential.", null],
+] as const)("refuses a failed save (%s) without writing settings or exposing service text", async (failure, message, key) => {
+  const { save, write, nango, notify, capture, requestAuthorization } = rotation();
+  const logs = (["debug", "log", "info", "warn", "error"] as const).map(method =>
+    vi.spyOn(console, method).mockImplementation(() => {}),
+  );
+  if (failure === "unconfigured") nango.isNangoConfigured.mockReturnValue(false);
+  if (failure === "import") nango.importNangoConnection.mockRejectedValueOnce(new Error(`Rejected ${newKey}`));
+  if (failure === "mismatch") {
+    nango.getNangoCredentials
+      .mockResolvedValueOnce({ apiKey: "old-key" })
+      .mockResolvedValueOnce({ apiKey: "old-key" })
+      .mockResolvedValueOnce({ apiKey: "wrong-key" });
+  }
+
+  expect(await save()).toEqual({ banner: "error", error: message, message });
+  expect(write).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+  expect(capture).not.toHaveBeenCalled();
+  for (const log of logs) expect(log).not.toHaveBeenCalled();
+  expect(nango.deleteNangoConnection).toHaveBeenCalledTimes(failure === "mismatch" ? 1 : 0);
+  expect(nango.clearNangoConnectionRecords).toHaveBeenCalledTimes(failure === "mismatch" ? 1 : 0);
+  expect(await requestAuthorization()).toBe(key);
+});
+
+it("ignores an old key and drops it on the next settings write", async () => {
+  const { rows, surface, requestAuthorization } = activate();
+  rows.set("openai", {
+    apiKey: { ciphertext: "sealed", iv: "iv" }, projectId: "fresh", defaultModel: "old", lastValidatedAt: "old",
   });
-  const connection = readOpenAIConnection();
-  expect(connection?.defaultModel).toBe("");
-  expect(connection?.apiKey).toBe(readable ? "fake" : undefined);
-  if (!readable) expect(connection).not.toHaveProperty("apiKey");
+  expect(await surface.getConfiguredAPIKey()).toBeNull();
+  expect(await requestAuthorization()).toBeNull();
+  expect(readOpenAIConnection()).not.toHaveProperty("apiKey");
+  updateOpenAIConnection({ defaultModel: "", projectId: undefined });
+  expect(rows.get("openai")).toStrictEqual({
+    projectId: "fresh", defaultModel: "", lastValidatedAt: expect.stringMatching(/^\d{4}-/),
+  });
 });
 
 it("clears credentials and validation while keeping preferences", () => {
@@ -270,7 +259,7 @@ it("clears credentials and validation while keeping preferences", () => {
     defaultModel: "chosen", serviceTier: "priority", loggingEnabled: true, promptCachingEnabled: false,
   } as const;
   updateOpenAIConnection({
-    ...preferences, sealedApiKey: sealOpenAIKey("fake"), projectId: "p", organizationId: "o", availableModels: ["chosen"],
+    ...preferences, projectId: "p", organizationId: "o", availableModels: ["chosen"],
   });
   expect(readOpenAIConnection()).toMatchObject({ projectId: "p", organizationId: "o", availableModels: ["chosen"] });
   clearOpenAIConnection();
@@ -290,7 +279,7 @@ it.each([true, false])("applies defaults only on read in development mode %s", (
 });
 
 it("ignores plaintext keys and invalid settings", () => {
-  const { rows, decryptSecret } = activate();
+  const { rows } = activate();
   rows.set("openai", {
     apiKey: "fake", serviceTier: "other", loggingEnabled: "true", promptCachingEnabled: 1,
     availableModels: ["model", 1], defaultModel: 5, projectId: [], organizationId: {}, lastValidatedAt: true,
@@ -298,7 +287,6 @@ it("ignores plaintext keys and invalid settings", () => {
   expect(readOpenAIConnection()).toEqual({
     serviceTier: "default", loggingEnabled: false, promptCachingEnabled: false, availableModels: [],
   });
-  expect(decryptSecret).not.toHaveBeenCalled();
   updateOpenAIConnection({});
   expect(rows.get("openai")).not.toHaveProperty("apiKey");
 });
@@ -306,8 +294,8 @@ it("ignores plaintext keys and invalid settings", () => {
 it("changes only logging and warns when enabling it", () => {
   const { rows } = activate();
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  const prior = { projectId: "private", lastValidatedAt: "then", apiKey: { ciphertext: "sealed", iv: "iv" } };
-  rows.set("openai", prior);
+  const prior = { projectId: "private", lastValidatedAt: "then" };
+  rows.set("openai", { ...prior, apiKey: { ciphertext: "sealed", iv: "iv" } });
   updateOpenAILoggingEnabled(true);
   expect(rows.get("openai")).toStrictEqual({ ...prior, loggingEnabled: true });
   expect(warn).toHaveBeenCalledWith(expect.stringMatching(/full request and response bodies.*local log file/i));
@@ -315,18 +303,4 @@ it("changes only logging and warns when enabling it", () => {
   updateOpenAILoggingEnabled(false);
   expect(rows.get("openai")).toStrictEqual({ ...prior, loggingEnabled: false });
   expect(warn).toHaveBeenCalledTimes(1);
-});
-
-it("rejects a plain key at the write boundary", () => {
-  const { write } = activate();
-  // @ts-expect-error A plain key is invalid even for an untyped caller.
-  expect(() => updateOpenAIConnection({ sealedApiKey: "fake" })).toThrow("Expected a sealed OpenAI key");
-  expect(write).not.toHaveBeenCalled();
-});
-
-it("propagates sealing failure without writing anything", () => {
-  const { encryptSecret, write } = activate();
-  encryptSecret.mockImplementationOnce(() => { throw new Error("missing instance key"); });
-  expect(() => updateOpenAIConnection({ sealedApiKey: sealOpenAIKey("fake") })).toThrow("missing instance key");
-  expect(write).not.toHaveBeenCalled();
 });

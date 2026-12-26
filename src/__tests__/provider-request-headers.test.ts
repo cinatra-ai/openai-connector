@@ -15,9 +15,9 @@ import { executeOpenAIResponsesRequest, listAvailableOpenAIModels } from "../ind
 
 const SELF_CLIENT_SECRET = "self-client-secret-canary";
 
-type StoredRow = { apiKey: string; organizationId?: string; projectId?: string };
+type Connection = { apiKey: string; organizationId?: string; projectId?: string };
 
-function activate(row: StoredRow) {
+function activate({ apiKey, ...row }: Connection) {
   const services: Record<string, unknown> = {
     "@cinatra-ai/host:mcp-self-client": {
       buildHeaders: () => ({
@@ -28,11 +28,14 @@ function activate(row: StoredRow) {
       }),
     },
     "@cinatra-ai/host:connector-config": {
-      read: () => ({ ...row, apiKey: { ciphertext: "sealed", iv: "iv" } }),
+      read: () => row,
     },
-    "@cinatra-ai/host:secrets-codec": { decryptSecret: () => row.apiKey },
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
-    "nango-system": { isNangoConfigured: () => false },
+    "nango-system": {
+      isNangoConfigured: () => true,
+      getPrimarySavedNangoConnection: () => ({ providerConfigKey: "p", connectionId: "c" }),
+      getNangoCredentials: async () => ({ apiKey }),
+    },
   };
   register({
     capabilities: {
