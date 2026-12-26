@@ -153,9 +153,9 @@ it("drops a timed out save and keeps later changes behind the running save", asy
   vi.useFakeTimers();
   try {
     const { first, release, save, clear, write, nango } = await heldRotation();
-    // The same key and project would pass the replacement check even after the first save.
+    // It finds its own key and project after the first save, so it would be written if it still ran.
     let outcome: unknown;
-    const second = save().then(result => { outcome = result; });
+    const second = save("").then(result => { outcome = result; });
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(29_999);
     const beforeLimit = outcome;
@@ -276,9 +276,36 @@ it.each([
   expect(notify).not.toHaveBeenCalled();
   expect(capture).not.toHaveBeenCalled();
   for (const log of logs) expect(log).not.toHaveBeenCalled();
-  expect(nango.deleteNangoConnection).toHaveBeenCalledTimes(failure === "mismatch" ? 1 : 0);
-  expect(nango.clearNangoConnectionRecords).toHaveBeenCalledTimes(failure === "mismatch" ? 1 : 0);
+  expect(nango.deleteNangoConnection).toHaveBeenCalledTimes(failure === "mismatch" ? 2 : 0);
+  expect(nango.clearNangoConnectionRecords).toHaveBeenCalledTimes(failure === "mismatch" ? 3 : 0);
   expect(await requestAuthorization()).toBe(key);
+});
+
+it("lets no call use an unverified key when both cleanups fail", async () => {
+  const { save, write, nango, requestAuthorization } = rotation();
+  nango.getNangoCredentials.mockResolvedValueOnce({ apiKey: "wrong-key" });
+  nango.deleteNangoConnection.mockRejectedValue(new Error("offline"));
+  nango.clearNangoConnectionRecords.mockRejectedValueOnce(new Error("offline"));
+  expect(await save()).toMatchObject({ banner: "error", error: expect.stringMatching(/^Nango credential verification failed/) });
+  expect(await requestAuthorization()).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each(["fails", "hangs"])("says that an unverified key might be used when its mark cannot be cleared (%s)", async (how) => {
+  vi.useFakeTimers();
+  try {
+    const { save, write, nango } = rotation();
+    nango.getNangoCredentials.mockResolvedValueOnce({ apiKey: "wrong-key" });
+    nango.clearNangoConnectionRecords
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(() => how === "hangs" ? new Promise(() => {}) : Promise.reject(new Error("offline")));
+    const saved = save();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await saved).toMatchObject({ banner: "error", error: expect.stringMatching(/might still resolve/) });
+    expect(write).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("ignores an old key and drops it on the next settings write", async () => {

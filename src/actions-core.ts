@@ -29,7 +29,10 @@ import {
 /** The manage-permission gate both build sites inject. MUST fail closed. */
 export type OpenAIManageGuard = () => Promise<void>;
 
-async function withBudget<T>(work: Promise<T>, timeoutReason: string, budgetMs: number): Promise<T> {
+/** The limit for each step that cleans up after a key that could not be verified. */
+const CLEANUP_BUDGET_MS = 5_000;
+
+async function withBudget<T>(work: Promise<T>, timeoutReason: string, budgetMs = CLEANUP_BUDGET_MS): Promise<T> {
   let budget: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -169,6 +172,27 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
           const unconfigured = "Configure the connection service first so OpenAI API requests can authenticate.";
           const unverified = "Nango credential verification failed: the readback value did not match the saved credential.";
           const reason = error instanceof Error ? error.message : undefined;
+          if (reason === unverified) {
+            // The sync has tried both cleanups and hides their errors. While the mark
+            // "saved" stands, a call could use the unverified key, so it is cleared once
+            // more, and a failure is said.
+            try {
+              await withBudget(
+                getOpenAIDeps().nango.clearConnectionRecords("openai"),
+                "the connection-service pointer clear did not complete",
+              );
+            } catch {
+              redirect(
+                `${errorRedirectTo}error=${encodeURIComponent(
+                  "The OpenAI key was validated but could not be saved: the stored connection-service pointer could not be cleared, so an unverified credential might still resolve. Nothing was changed — retry.",
+                )}`,
+              );
+            }
+            await withBudget(
+              clearOpenAIConnectionFromNango(),
+              "the best-effort remote cleanup did not complete",
+            ).catch(() => null);
+          }
           const message = reason === unconfigured || reason === unverified
             ? reason
             : "The connection service did not accept the credential copy.";
