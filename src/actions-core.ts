@@ -98,20 +98,22 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     const submittedModel = parsed.defaultModel === LATEST_MODEL_OPTION ? "" : parsed.defaultModel || undefined;
     const newModel = submittedModel === (existing?.defaultModel ?? "") ? undefined : submittedModel;
 
-    // Bypass the cache for both reads. An unreadable key can still be replaced. The error of
-    // the service stays out, because it can quote the key.
+    // The key the calls use, past the cache. A save with a new key replaces it and does not
+    // ask the service for it, which can be out of reach. The error of the service stays out,
+    // because it can quote the key.
     const savedKey = async () => {
+      if (apiKey) return undefined;
       try {
         return (await getConfiguredOpenAIConnection(undefined, { forceRefresh: true }))?.apiKey;
       } catch {
-        if (apiKey) return undefined;
         redirect(`${errorRedirectTo}error=${encodeURIComponent(UNVALIDATED_MESSAGE)}`);
       }
     };
     // Another person can change the connection while this save works with the one it
     // read. The key, the project and the organization count together, because the list
-    // of models is theirs. The time of the last save shows a save that ended during the
-    // first read of the key. A connection that already is what this save writes is fine.
+    // of models is theirs. The time of the last save shows every save that ended meanwhile,
+    // also one of the key, which the row does not hold. Without a new key, a connection
+    // that already is what this save writes is fine.
     const scopeOf = (...scope: Array<string | undefined>) => JSON.stringify(scope.map((part) => part || ""));
     const refuseWhenReplaced = async (keyAtStart: string | undefined) => {
       const key = await savedKey();
@@ -120,7 +122,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
       const unchanged =
         row?.lastValidatedAt === existing?.lastValidatedAt &&
         current === scopeOf(keyAtStart, existing?.projectId, existing?.organizationId);
-      if (!unchanged && current !== scopeOf(apiKey || keyAtStart, projectId, organizationId)) {
+      if (!unchanged && (apiKey || current !== scopeOf(keyAtStart, projectId, organizationId))) {
         redirect(`${errorRedirectTo}error=${encodeURIComponent(CONNECTION_REPLACED_MESSAGE)}`);
       }
     };

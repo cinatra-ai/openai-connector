@@ -436,14 +436,17 @@ describe("the default model of a connection without a chosen model", () => {
   });
 });
 
-/** Hold a save at its first read of the saved key, let another person's action run to its end, then go on. */
+/** Hold a save at its first read, of the saved key or with a new key of the list, let another person's action run to its end, then go on. */
 async function saveDuring(fields: Row, action: "saveConnection" | "clearConnection", input: object) {
   const { opened, open } = gate();
   const held = vi.fn(() => opened);
   keyGate = held;
+  listGate = opened;
+  listReads = [];
   const saved = uiAction("saveConnection", fields);
-  await vi.waitFor(() => expect(held).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(held.mock.calls.length + listReads.length).toBe(1));
   keyGate = async () => {};
+  listGate = Promise.resolve();
   expect(await uiAction(action, input)).toEqual({ banner: action === "saveConnection" ? "saved" : "cleared" });
   const changed = { ...row };
   const changedKey = serviceKey;
@@ -635,11 +638,10 @@ describe("a save while another person changes the connection", () => {
     expect(row).toEqual({ projectId: "proj_1", defaultModel: "" });
   });
 
-  it("passes when the other person made the same connection", async () => {
-    const same = { apiKey: "other-made-up-key", projectId: "proj_2" };
+  it("passes without a new key when the other person made the same connection", async () => {
+    const same = { projectId: "proj_2" };
     const { result } = await saveDuring({ ...same, defaultModel: "gpt-5.5" }, "saveConnection", same);
     expect(result).toEqual({ banner: "saved" });
-    expect(serviceKey).toBe(same.apiKey);
     expect(row).toMatchObject({ projectId: same.projectId, defaultModel: "gpt-5.5" });
   });
 

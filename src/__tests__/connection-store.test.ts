@@ -200,37 +200,25 @@ it("uses the service after first save, rotation and blank submission, keeping ev
   }
 });
 
-it("can replace a former key that cannot be read at either comparison", async () => {
+it("does not ask the service for the former key when a new one is saved", async () => {
   const { save, nango, requestAuthorization } = rotation();
-  const failure = new Error("Cannot read old-key");
-  nango.getNangoCredentials.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+  // The service cannot be read until the new key is there.
+  nango.getNangoCredentials.mockRejectedValue(new Error("Cannot read old-key"));
+  nango.importNangoConnection.mockImplementationOnce(async ({ credentials }) => {
+    expect(nango.getNangoCredentials).not.toHaveBeenCalled();
+    nango.getNangoCredentials.mockResolvedValue(credentials);
+  });
   expect(await save()).toEqual({ banner: "saved" });
   expect(await requestAuthorization()).toBe(`Bearer ${newKey}`);
 });
 
-it("refuses when another save came between two failed reads of the former key", async () => {
-  const { save, nango, requestAuthorization } = rotation();
-  const failure = new Error("Cannot read old-key");
-  nango.getNangoCredentials.mockImplementationOnce(async () => {
-    expect(await save("other-key", "old-project")).toEqual({ banner: "saved" });
-    nango.getNangoCredentials.mockRejectedValueOnce(failure);
-    throw failure;
-  });
-  expect(await save(newKey, "old-project")).toMatchObject({
-    banner: "error", error: expect.stringMatching(/changed or disconnected meanwhile/),
-  });
-  expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
-  expect(await requestAuthorization()).toBe("Bearer other-key");
-});
-
-it.each([newKey, ""])("refuses when another save ended during the first read of the key (new key %j)", async (input) => {
+it("refuses a save without a key when another save ended during its first read of the key", async () => {
   const { save, nango, requestAuthorization } = rotation();
   nango.getNangoCredentials.mockImplementationOnce(async () => {
     expect(await save("other-key", "old-project")).toEqual({ banner: "saved" });
     return { apiKey: "other-key" };
   });
-  // A project of its own, or the save without a key would write what is there already.
-  expect(await save(input, input ? "old-project" : "new-project")).toMatchObject({
+  expect(await save("", "new-project")).toMatchObject({
     banner: "error", error: expect.stringMatching(/changed or disconnected meanwhile/),
   });
   expect(readOpenAIConnection()?.projectId).toBe("old-project");
@@ -253,8 +241,8 @@ it("reads the key no more once the service has confirmed the new one", async () 
     reads = nango.getNangoCredentials.mock.calls.length;
   });
   expect(await save()).toEqual({ banner: "saved" });
-  // Two comparisons and the check of the import.
-  expect(reads).toBe(3);
+  // Only the check of the import.
+  expect(reads).toBe(1);
   expect(nango.getNangoCredentials).toHaveBeenCalledTimes(reads);
   expect(readOpenAIConnection()?.projectId).toBe("new-project");
 });
@@ -280,10 +268,7 @@ it.each([
   if (failure === "unconfigured") nango.isNangoConfigured.mockReturnValue(false);
   if (failure === "import") nango.importNangoConnection.mockRejectedValueOnce(new Error(`Rejected ${newKey}`));
   if (failure === "mismatch") {
-    nango.getNangoCredentials
-      .mockResolvedValueOnce({ apiKey: "old-key" })
-      .mockResolvedValueOnce({ apiKey: "old-key" })
-      .mockResolvedValueOnce({ apiKey: "wrong-key" });
+    nango.getNangoCredentials.mockResolvedValueOnce({ apiKey: "wrong-key" });
   }
 
   expect(await save()).toEqual({ banner: "error", error: message, message });

@@ -97,14 +97,7 @@ describe("saveConnection — validate-before-persist ordering", () => {
     expect(idx.listAvailableOpenAIModels).toHaveBeenCalledTimes(1);
     expect(idx.syncOpenAIConnectionToNango).toHaveBeenCalledTimes(1);
     expect(updateOpenAIConnection).toHaveBeenCalledTimes(1);
-    expect(idx.getConfiguredOpenAIConnection).toHaveBeenNthCalledWith(1, undefined, { forceRefresh: true });
-    expect(idx.getConfiguredOpenAIConnection).toHaveBeenNthCalledWith(2, undefined, { forceRefresh: true });
-    expect(idx.getConfiguredOpenAIConnection.mock.invocationCallOrder[0]).toBeLessThan(
-      idx.listAvailableOpenAIModels.mock.invocationCallOrder[0],
-    );
-    expect(idx.getConfiguredOpenAIConnection.mock.invocationCallOrder[1]).toBeLessThan(
-      idx.syncOpenAIConnectionToNango.mock.invocationCallOrder[0],
-    );
+    expect(idx.getConfiguredOpenAIConnection).not.toHaveBeenCalled();
     // validate -> sync -> DB update
     expect(idx.listAvailableOpenAIModels.mock.invocationCallOrder[0]).toBeLessThan(
       idx.syncOpenAIConnectionToNango.mock.invocationCallOrder[0],
