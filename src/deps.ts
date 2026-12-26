@@ -10,11 +10,6 @@ export type SealedSecret = { ciphertext: string; iv: string };
  * impls at boot. Keys are literal-scoped to this connector's slug so an invalid
  * key can't compile here. Returns stay permissive (`unknown`); the connector reads
  * credentials defensively at the call site.
- *
- * Differs from gemini's capability in two ways: (1) `importConnection` accepts an
- * optional `connectorKey` + `metadata` (openai PASSES `connectorKey:"openai"` and
- * metadata; gemini omits both); (2) it exposes two render-helpers — `getStatus`
- * and `getFrontendConfig` — that the openai settings page reads.
  */
 export interface OpenAINangoCapability {
   /** True when the workspace has Nango configured (credentials present). */
@@ -23,7 +18,7 @@ export interface OpenAINangoCapability {
    *  null when none is saved. */
   getPrimarySavedConnection(
     connectorKey: "openai",
-  ): { providerConfigKey: string; connectionId: string; displayName?: string } | null;
+  ): { providerConfigKey: string; connectionId: string; displayName?: string; metadata?: Record<string, unknown> } | null;
   /** Ensure the provider-config (integration) row exists. */
   ensureIntegration(input: {
     provider: string;
@@ -48,11 +43,7 @@ export interface OpenAINangoCapability {
     connectionId: string,
     opts?: { forceRefresh?: boolean },
   ): Promise<unknown>;
-  /** Persist the cinatra-side pointer row AFTER a verified readback.
-   *  `{ multiple: false }` enforces a single workspace-wide credential. The
-   *  pointer is the "verified + committed" signal `getConfiguredOpenAIAPIKey`
-   *  gates its Nango read on, so it must never be written before the readback
-   *  compare passes. */
+  /** Publish the verified pointer after writing the settings row. */
   saveConnectionRecord(
     connectorKey: "openai",
     record: {
@@ -63,10 +54,8 @@ export interface OpenAINangoCapability {
     },
     opts?: { multiple?: boolean },
   ): Promise<unknown>;
-  /** Delete the Nango connection (scrubs stored credentials). */
-  deleteConnection(providerConfigKey: string, connectionId: string): Promise<unknown>;
-  /** Clear the cinatra-side pointer rows for this connector. */
-  clearConnectionRecords(connectorKey: "openai"): Promise<unknown>;
+  deleteConnectionStrict(providerConfigKey: string, connectionId: string): Promise<void>;
+  removeConnectionRecord(connectorKey: "openai", connectionId: string): Promise<unknown>;
   /** Provider-config-key bag — only this connector's slug is exposed. */
   providerConfigKeys: { openai: string };
   /** Connection-id bag — only this connector's slug is exposed. */
@@ -132,4 +121,18 @@ export function getOpenAIDeps(): OpenAIConnectorDeps {
 /** @internal test-only. */
 export function _resetOpenAIDepsForTests(): void {
   _holder[OPENAI_DEPS_KEY] = null;
+}
+
+export async function withBudget<T>(work: Promise<T>, budgetMs = 5_000): Promise<T> {
+  let budget: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        budget = setTimeout(() => reject(new Error()), budgetMs);
+      }),
+    ]);
+  } finally {
+    if (budget !== undefined) clearTimeout(budget);
+  }
 }

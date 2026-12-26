@@ -1,11 +1,3 @@
-// Credential-lifecycle unit tests for the openai connector's index.ts:
-//   - verify-before-persist: syncOpenAIConnectionToNango imports WITHOUT the
-//     auto-pointer, forceRefresh readback-compares, and saves the pointer ONLY
-//     on match (throwing a token-free error otherwise);
-//   - pointer-gated read: getConfiguredOpenAIConnection never reads a Nango
-//     credential without a saved pointer (no deterministic fallback), and still
-//     resolves the validated DB copy when no pointer exists.
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getConfiguredOpenAIConnection, syncOpenAIConnectionToNango } from "../index";
@@ -44,9 +36,11 @@ function makeDeps(opts: {
     ),
     ensureIntegration: vi.fn(async () => ({})),
     importConnection: vi.fn(async (_input: Record<string, unknown>) => ({})),
-    deleteConnection: vi.fn(async () => ({})),
-    clearConnectionRecords: vi.fn(async (_key: "openai") => {
-      savedConnection = null;
+    deleteConnection: vi.fn(async () => {}),
+    clearConnectionRecords: vi.fn(async () => { savedConnection = null; }),
+    deleteConnectionStrict: vi.fn(async () => {}),
+    removeConnectionRecord: vi.fn(async (_key: "openai", id: string) => {
+      if (savedConnection?.connectionId === id) savedConnection = null;
     }),
     providerConfigKeys: { openai: PCK },
     connectionIds: { openai: CID },
@@ -74,82 +68,41 @@ afterEach(() => {
 });
 
 describe("syncOpenAIConnectionToNango — verify-before-persist (finding 1)", () => {
-  it("imports WITHOUT connectorKey, verifies the readback, THEN saves the pointer with metadata", async () => {
-    const { nango } = makeDeps({ configured: true, credentials: { apiKey: "sk-new" } });
-    await syncOpenAIConnectionToNango({ apiKey: "  sk-new  ", projectId: "proj_1" });
-
-    expect(nango.importConnection).toHaveBeenCalledTimes(1);
-    const importArg = nango.importConnection.mock.calls[0][0];
-    expect("connectorKey" in importArg).toBe(false);
-    expect(importArg.credentials).toEqual({ type: "API_KEY", apiKey: "sk-new" });
-    expect(importArg.metadata).toEqual({ projectId: "proj_1", organizationId: null });
-
-    expect(nango.getCredentials).toHaveBeenCalledWith(PCK, CID, { forceRefresh: true });
-    expect(nango.saveConnectionRecord).toHaveBeenCalledWith(
-      "openai",
-      expect.objectContaining({
-        connectionId: CID,
-        providerConfigKey: PCK,
-        metadata: { projectId: "proj_1", organizationId: null },
-      }),
-      { multiple: false },
-    );
-    // The pointer commit happens strictly AFTER the import + readback.
-    expect(nango.saveConnectionRecord.mock.invocationCallOrder[0]).toBeGreaterThan(
-      nango.getCredentials.mock.invocationCallOrder[0],
-    );
-  });
-
-  it("THROWS on a readback mismatch, rolls back (deletes the credential + drops the pointer), and does NOT save a pointer; the message carries no token", async () => {
-    const { nango } = makeDeps({ configured: true, credentials: { apiKey: "sk-STORED-DIFFERENT" } });
-    await expect(syncOpenAIConnectionToNango({ apiKey: "sk-new" })).rejects.toThrow(/verification failed/i);
-    expect(nango.saveConnectionRecord).not.toHaveBeenCalled();
-    expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
-    expect(nango.clearConnectionRecords).toHaveBeenCalledWith("openai");
-  });
-
-  it("treats a readback READ ERROR (not just a mismatch) as unverified and rolls back fail-closed", async () => {
-    const { nango } = makeDeps({ configured: true });
-    nango.getCredentials.mockRejectedValueOnce(new Error("nango read blip"));
-    await expect(syncOpenAIConnectionToNango({ apiKey: "sk-new" })).rejects.toThrow(/verification failed/i);
-    expect(nango.saveConnectionRecord).not.toHaveBeenCalled();
-    expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
-    expect(nango.clearConnectionRecords).toHaveBeenCalledWith("openai");
-  });
-
-  it("on a ROTATION (existing pointer) with a readback mismatch, deletes the mutated credential AND drops the stale pointer so it is NOT reachable via Nango", async () => {
-    const { nango } = makeDeps({
-      configured: true,
-      // A prior verified pointer references the deterministic location whose
-      // credential the import just mutated.
-      savedConnection: { providerConfigKey: PCK, connectionId: CID },
-      credentials: { apiKey: "sk-rotated-unverified" }, // readback != trimmed input
-      dbRow: null,
+  it("imports without a pointer and returns the verified record to the save", async () => {
+    const { nango } = makeDeps({ credentials: { apiKey: "sk-new" } });
+    const record = await syncOpenAIConnectionToNango({ apiKey: "  sk-new  ", projectId: "proj_1" });
+    expect(record).toEqual({
+      connectionId: CID,
+      providerConfigKey: PCK,
+      metadata: { copyId: expect.stringMatching(/^[0-9a-f-]{36}$/), projectId: "proj_1", organizationId: null },
     });
-    await expect(syncOpenAIConnectionToNango({ apiKey: "sk-new" })).rejects.toThrow(/verification failed/i);
-    expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
-    expect(nango.clearConnectionRecords).toHaveBeenCalledWith("openai");
-    // The mutated credential + stale pointer are gone → the pointer-gated read
-    // cannot reach the unverified credential (fail-closed rotation).
-    await expect(getConfiguredOpenAIConnection()).resolves.toBeNull();
+    expect(nango.importConnection).toHaveBeenCalledWith({
+      ...(record ?? {}), credentials: { type: "API_KEY", apiKey: "sk-new" },
+    });
+    expect(nango.getCredentials).toHaveBeenCalledWith(PCK, nango.importConnection.mock.calls[0][0].connectionId, { forceRefresh: true });
+    expect(nango.saveConnectionRecord).not.toHaveBeenCalled();
   });
 
-  it("still drops the pointer when the credential DELETE fails (fail-closed across a cleanup failure)", async () => {
-    const { nango } = makeDeps({
-      configured: true,
-      savedConnection: { providerConfigKey: PCK, connectionId: CID },
-      credentials: { apiKey: "sk-rotated-unverified" },
-      dbRow: null,
-    });
-    nango.deleteConnection.mockRejectedValueOnce(new Error("nango delete failed"));
-    await expect(syncOpenAIConnectionToNango({ apiKey: "sk-new" })).rejects.toThrow(/verification failed/i);
-    // deleteConnection rejected, but clearConnectionRecords was STILL attempted
-    // (allSettled), so the stale pointer is dropped and the credential is
-    // unreachable via the pointer-gated read.
-    expect(nango.deleteConnection).toHaveBeenCalledWith(PCK, CID);
-    expect(nango.clearConnectionRecords).toHaveBeenCalledWith("openai");
-    await expect(getConfiguredOpenAIConnection()).resolves.toBeNull();
-  });
+  it.each(["mismatch", "read error", "rotation", "delete error"])(
+    "discards only the unverified import on %s", async failure => {
+      const previous = failure === "rotation" || failure === "delete error"
+        ? { providerConfigKey: PCK, connectionId: "old" } : null;
+      const { nango } = makeDeps({
+        savedConnection: previous, dbRow: { copyId: "old" }, credentials: { apiKey: "old-key" },
+      });
+      if (failure === "read error") nango.getCredentials.mockRejectedValueOnce(new Error("read failed"));
+      if (failure === "delete error") nango.deleteConnectionStrict.mockRejectedValueOnce(new Error("delete failed"));
+      await expect(syncOpenAIConnectionToNango({ apiKey: "sk-new" })).rejects.toThrow(
+        /^Nango credential verification failed: the readback value did not match the saved credential\.$/,
+      );
+      const id = nango.importConnection.mock.calls[0][0].connectionId;
+      expect(id).toBe(CID);
+      expect(nango.deleteConnectionStrict).toHaveBeenCalledWith(PCK, id);
+      expect(nango.saveConnectionRecord).not.toHaveBeenCalled();
+      expect(nango.getPrimarySavedConnection("openai")).toEqual(previous);
+      expect((await getConfiguredOpenAIConnection())?.apiKey).toBe(previous ? "old-key" : undefined);
+    },
+  );
 
   it("rejects a blank key before importing anything", async () => {
     const { nango } = makeDeps({ configured: true });
@@ -172,14 +125,25 @@ describe("getConfiguredOpenAIConnection — pointer-gated read (finding 1)", () 
     expect(nango.getCredentials).not.toHaveBeenCalled();
   });
 
-  it("reads the credential ONLY through the saved pointer's keys", async () => {
+  it("uses the dialog pointer without a copyId over the stored key", async () => {
     const { nango } = makeDeps({
       configured: true,
       savedConnection: { providerConfigKey: "pck-1", connectionId: "cid-1" },
+      dbRow: { apiKey: "sk-db", copyId: "different" },
       credentials: { apiKey: "sk-live" },
     });
     await expect(getConfiguredOpenAIConnection()).resolves.toMatchObject({ apiKey: "sk-live" });
     expect(nango.getCredentials).toHaveBeenCalledWith("pck-1", "cid-1", undefined);
+  });
+
+  it("retries only once when the dialog pointer keeps changing and the row has no key", async () => {
+    const { nango } = makeDeps({ credentials: { apiKey: "unpaired" } });
+    let id = 0;
+    nango.getPrimarySavedConnection.mockImplementation(() => ({
+      providerConfigKey: PCK, connectionId: String(++id),
+    }));
+    await expect(getConfiguredOpenAIConnection()).resolves.toBeNull();
+    expect(nango.getCredentials).toHaveBeenCalledTimes(2);
   });
 
   it("falls back to the validated DB-stored key when there is no Nango pointer", async () => {

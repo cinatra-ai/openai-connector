@@ -95,13 +95,13 @@ function activate(guard: Guard) {
     "@cinatra-ai/host:notifications": port("notifications", { create: async () => {} }),
     "nango-system": port("nango", {
       isNangoConfigured: () => true,
-      getPrimarySavedNangoConnection: () => null,
+      getPrimarySavedNangoConnection: () => ({ providerConfigKey: "p", connectionId: "old" }),
       ensureNangoIntegration: async () => ({}),
       importNangoConnection: async () => ({}),
       getNangoCredentials: async () => ({ apiKey: API_KEY }),
       saveNangoConnectionRecord: async () => ({}),
-      deleteNangoConnection: async () => ({}),
-      clearNangoConnectionRecords: async () => ({}),
+      deleteNangoConnectionStrict: async () => ({}),
+      removeNangoConnectionRecord: async () => ({}),
       providerConfigKeys: { openai: "openai-config" },
       connectionIds: { openai: "openai-connection" },
     }),
@@ -162,7 +162,7 @@ function credentials(): FormData {
 }
 
 const SAVE_WRITES = ["network.fetch", "nango.importNangoConnection", "codec.encryptSecret", "config.write"];
-const CLEAR_WRITES = ["nango.deleteNangoConnection", "config.write"];
+const CLEAR_WRITES = ["nango.removeNangoConnectionRecord", "nango.deleteNangoConnectionStrict", "config.write"];
 
 const WRITE_ROADS: Array<{
   road: string;

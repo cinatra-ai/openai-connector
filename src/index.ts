@@ -2,7 +2,8 @@ import { redactAuthorizationDeep } from "./log-redaction";
 import { OPENAI_LOG_CAPTURE_CHANNEL } from "./log-capture-channel";
 import { resolveLoggingEnabled } from "./logging-policy";
 import type { HostRequiredPackageDefinition } from "@cinatra-ai/sdk-extensions";
-import { getOpenAIDeps } from "./deps";
+import { randomUUID } from "node:crypto";
+import { getOpenAIDeps, withBudget } from "./deps";
 import { readOpenAIConnection, updateOpenAILoggingEnabled } from "./connection-store";
 import type { OpenAIServiceTier } from "./openai-connection-types";
 import { latestModel, listModels, ModelListError } from "./latest-model";
@@ -205,8 +206,34 @@ export async function getConfiguredOpenAIConnection(
   connection?: OpenAIConnectionConfig,
   opts?: { forceRefresh?: boolean },
 ) {
-  const storedConnection = readOpenAIConnection();
-  const nangoApiKey = await getConfiguredOpenAIAPIKey(opts);
+  const { nango } = getOpenAIDeps();
+  let storedConnection = readOpenAIConnection();
+  let nangoApiKey: string | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pointer = nango.isConfigured() ? nango.getPrimarySavedConnection("openai") : null;
+    const copyId = pointer?.metadata?.copyId;
+    // The host's connect dialog saves a pointer without a mark.
+    if (!pointer || (copyId !== undefined && copyId !== storedConnection?.copyId)) break;
+    const { providerConfigKey, connectionId } = pointer;
+    let credentials: unknown;
+    try {
+      credentials = await withBudget(nango.getCredentials(providerConfigKey, connectionId, opts));
+    } catch (error) {
+      // Settings validation requires a fresh read.
+      if (opts?.forceRefresh) throw error;
+    }
+    const current = nango.getPrimarySavedConnection("openai");
+    if (
+      current && current.connectionId === connectionId && current.providerConfigKey === providerConfigKey &&
+      current.metadata?.copyId === copyId
+    ) {
+      nangoApiKey = extractOpenAIApiKey(credentials);
+      break;
+    }
+    // A rotation crossed the read. Keep the original pair when possible.
+    if (storedConnection?.apiKey?.trim() || attempt === 1) break;
+    storedConnection = readOpenAIConnection();
+  }
   const directApiKey =
     typeof connection?.apiKey === "string" && connection.apiKey.trim().length > 0
       ? connection.apiKey.trim()
@@ -270,29 +297,16 @@ function extractOpenAIApiKey(credentials: unknown): string | null {
   return null;
 }
 
-async function getConfiguredOpenAIAPIKey(opts?: { forceRefresh?: boolean }) {
+// A caller's timeout does not end a change at the service.
+const serviceChain = Symbol.for("@cinatra-ai/openai-connector:serviceChanges");
+const shared = globalThis as typeof globalThis & { [serviceChain]?: Promise<void> };
+
+export async function clearOpenAIConnectionFromNango(record: { providerConfigKey: string; connectionId: string }) {
   const { nango } = getOpenAIDeps();
-  if (!nango.isConfigured()) {
-    return null;
-  }
-  // Require a saved local Nango pointer BEFORE reading the credential. Without
-  // this gate a save that imported the credential but failed readback
-  // verification (and therefore correctly skipped `saveConnectionRecord`) would
-  // still leak an unverified credential via the deterministic
-  // providerConfigKey/connectionId fallback. The pointer is the
-  // "verified + committed" signal.
-  const savedConnection = nango.getPrimarySavedConnection("openai");
-  if (!savedConnection) {
-    return null;
-  }
-
-  const credentials = await nango.getCredentials(
-    savedConnection.providerConfigKey,
-    savedConnection.connectionId,
-    opts,
-  );
-
-  return extractOpenAIApiKey(credentials);
+  const previous = shared[serviceChain] ?? Promise.resolve();
+  const deletion = previous.then(() => nango.deleteConnectionStrict(record.providerConfigKey, record.connectionId));
+  shared[serviceChain] = deletion.catch(() => {});
+  await withBudget(deletion);
 }
 
 export async function syncOpenAIConnectionToNango(input: {
@@ -312,73 +326,49 @@ export async function syncOpenAIConnectionToNango(input: {
     throw new Error("Enter an OpenAI API key to continue.");
   }
   const metadata = {
+    copyId: randomUUID(),
     projectId: input.projectId ?? null,
     organizationId: input.organizationId ?? null,
   };
 
-  await nango.ensureIntegration({
-    provider: "openai",
-    providerConfigKey,
-    displayName: "Cinatra OpenAI",
-  });
-
-  // Readback-safe order (mirrors gemini/apify):
-  //   1. import WITHOUT `connectorKey` so the cinatra-side pointer is NOT
-  //      auto-written before verification.
-  //   2. forceRefresh readback + extract + compare against the trimmed input.
-  //      Any failure here — a value MISMATCH or a read ERROR — is treated as
-  //      unverified.
-  //   3. On failure, ROLL BACK fail-closed: the import already MUTATED the
-  //      credential at the deterministic (providerConfigKey, connectionId), so a
-  //      pre-existing saved pointer (a key rotation) would otherwise keep that
-  //      unverified credential reachable. Attempt BOTH cleanups regardless of
-  //      each other's outcome (allSettled) — deleting the connection OR dropping
-  //      the pointer each makes the credential unreachable via the pointer-gated
-  //      read, so one rejecting must not skip the other — then ALWAYS throw a
-  //      generic error (no token in the message); never proceed to save.
-  //   4. ONLY on a verified match save the pointer with `{ multiple: false }`.
-  await nango.importConnection({
-    providerConfigKey,
-    connectionId,
-    credentials: { type: "API_KEY", apiKey: trimmedInput },
-    metadata,
-  });
-
-  let readbackKey: string | null = null;
-  try {
-    const readback = await nango.getCredentials(providerConfigKey, connectionId, {
-      forceRefresh: true,
+  const record = { providerConfigKey, connectionId, metadata };
+  let abandoned = false;
+  let started = false;
+  async function verify() {
+    await nango.ensureIntegration({ provider: "openai", providerConfigKey, displayName: "Cinatra OpenAI" });
+    if (abandoned) return;
+    started = true;
+    await nango.importConnection({
+      ...record,
+      credentials: { type: "API_KEY", apiKey: trimmedInput },
     });
-    readbackKey = extractOpenAIApiKey(readback);
-  } catch {
-    readbackKey = null;
+    if (abandoned) return;
+    let readbackKey: string | null = null;
+    try {
+      readbackKey = extractOpenAIApiKey(await nango.getCredentials(providerConfigKey, connectionId, {
+        forceRefresh: true,
+      }));
+    } catch {
+      // Treat an unreadable key as unverified.
+    }
+    if (readbackKey !== trimmedInput) {
+      throw new Error("Nango credential verification failed: the readback value did not match the saved credential.");
+    }
   }
 
-  if (readbackKey !== trimmedInput) {
-    await Promise.allSettled([
-      nango.deleteConnection(providerConfigKey, connectionId),
-      nango.clearConnectionRecords("openai"),
-    ]);
-    throw new Error(
-      "Nango credential verification failed: the readback value did not match the saved credential.",
-    );
-  }
-
-  await nango.saveConnectionRecord(
-    "openai",
-    { connectionId, providerConfigKey, metadata },
-    { multiple: false },
-  );
-}
-
-export async function clearOpenAIConnectionFromNango() {
-  const { nango } = getOpenAIDeps();
-  const savedConnection = nango.getPrimarySavedConnection("openai");
-  await nango.deleteConnection(
-    savedConnection?.providerConfigKey ?? nango.providerConfigKeys.openai,
-    savedConnection?.connectionId ?? nango.connectionIds.openai,
-  );
-  await nango.clearConnectionRecords("openai");
+  let work = shared[serviceChain] ?? Promise.resolve();
+  const result = withBudget(work).then(() => {
+    work = verify();
+    return withBudget(work, 30_000);
+  });
+  // Keep the slot through a late import and its cleanup, even if the caller left.
+  shared[serviceChain] = result.catch(async () => {
+    abandoned = true;
+    await work.catch(() => {});
+    if (started) await nango.deleteConnectionStrict(providerConfigKey, connectionId);
+  }).catch(() => {});
+  await result;
+  return record;
 }
 
 export async function listAvailableOpenAIModels(input: {

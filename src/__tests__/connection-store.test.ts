@@ -7,6 +7,7 @@ import {
   updateOpenAILoggingEnabled,
 } from "../connection-store";
 import { _resetOpenAIDepsForTests } from "../deps";
+import { getConfiguredOpenAIConnection } from "../index";
 import { register } from "../register";
 
 vi.mock("next/navigation", () => ({
@@ -17,7 +18,7 @@ vi.mock("next/navigation", () => ({
 
 const aad = "@cinatra-ai/openai-connector:apiKey";
 
-function activate(development = false, nango: object = { isNangoConfigured: () => false }) {
+function activate(development = false, nango: object = { isNangoConfigured: () => false, getPrimarySavedNangoConnection: () => null }) {
   const notify = vi.fn(async () => {});
   const capture = vi.fn(async () => {});
   const rows = new Map<string, unknown>();
@@ -67,7 +68,10 @@ function activate(development = false, nango: object = { isNangoConfigured: () =
 }
 
 afterEach(() => {
+  // Some tests leave a service call pending forever.
+  Reflect.deleteProperty(globalThis, Symbol.for("@cinatra-ai/openai-connector:serviceChanges"));
   _resetOpenAIDepsForTests();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -83,52 +87,139 @@ it("saves through the registered action and reads the key through the provider",
 
 const newKey = "sk-rotationMarker-secretSuffix";
 
-function rotation() {
-  let serviceKey = "old-key";
-  const pointer = { providerConfigKey: "cinatra-openai", connectionId: "workspace" };
+const old = { apiKey: "old-key", projectId: "old-project", organizationId: "old-org" };
+const fresh = { apiKey: newKey, projectId: "new-project", organizationId: "new-org" };
+const partial = { banner: "savedWithoutConnectionService" };
+
+function gate() {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  return { pending, release };
+}
+
+function rotation(observe = (_step: string) => {}) {
+  const connections = new Map([["workspace", old.apiKey]]);
+  type Pointer = { providerConfigKey: string; connectionId: string; metadata?: { copyId: string } };
+  let pointer: Pointer | null = { providerConfigKey: "cinatra-openai", connectionId: "workspace", metadata: { copyId: "old" } };
+  const remove = vi.fn(async (_key: string, id: string) => {
+    if (pointer?.connectionId === id) pointer = null;
+    observe("remove");
+  });
+  const drop = vi.fn(async (_provider: string, id: string) => {
+    connections.delete(id);
+    observe("delete");
+  });
   const nango = {
     isNangoConfigured: vi.fn(() => true),
     providerConfigKeys: { openai: pointer.providerConfigKey },
-    connectionIds: { openai: pointer.connectionId },
+    connectionIds: { openai: "workspace" },
     getPrimarySavedNangoConnection: vi.fn(() => pointer),
-    getNangoCredentials: vi.fn(async () => ({ apiKey: serviceKey })),
-    ensureNangoIntegration: vi.fn(async () => ({})),
-    importNangoConnection: vi.fn(async ({ credentials }: { credentials: { apiKey: string } }) => {
-      serviceKey = credentials.apiKey;
+    getNangoCredentials: vi.fn(async (_provider?: string, id = pointer?.connectionId, opts?: { forceRefresh?: boolean }) => {
+      if (opts?.forceRefresh) observe("readback");
+      return { apiKey: connections.get(id ?? "") };
     }),
-    saveNangoConnectionRecord: vi.fn(async () => {}),
-    clearNangoConnectionRecords: vi.fn(async () => {}),
-    deleteNangoConnection: vi.fn(async () => { serviceKey = ""; }),
+    ensureNangoIntegration: vi.fn(async () => {
+      observe("ensure");
+      return {};
+    }),
+    importNangoConnection: vi.fn(async (input: { connectionId: string; credentials: { apiKey: string } }) => {
+      connections.set(input.connectionId, input.credentials.apiKey);
+      observe("import");
+    }),
+    saveNangoConnectionRecord: vi.fn(async (_key: string, record: Pointer) => {
+      observe("before publish");
+      pointer = record;
+      observe("publish");
+    }),
+    removeNangoConnectionRecord: remove,
+    deleteNangoConnectionStrict: drop,
+    clearNangoConnectionRecords: vi.fn(async () => { pointer = null; }),
+    deleteNangoConnection: drop,
   };
   const host = activate(false, nango);
-  host.keys.set("1", serviceKey);
+  host.keys.set("1", old.apiKey);
   const oldRow = {
-    apiKey: { ciphertext: "1", iv: "iv" }, projectId: "old-project", defaultModel: "old-model",
+    apiKey: { ciphertext: "1", iv: "iv" }, copyId: "old",
+    projectId: old.projectId, organizationId: old.organizationId, defaultModel: "old-model",
     availableModels: ["old-model"], lastValidatedAt: "then", serviceTier: "flex",
   };
   host.rows.set("openai", oldRow);
   vi.stubGlobal("fetch", async () => Response.json({ data: [{ id: "gpt-5.5" }] }));
-  const save = (apiKey = newKey, projectId = "new-project") => host.save({ apiKey, projectId });
-  return { ...host, save, nango, oldBytes: JSON.stringify(oldRow) };
+  const save = (apiKey = newKey, projectId = "new-project") => host.save({ apiKey, projectId, organizationId: fresh.organizationId });
+  return { ...host, save, nango, connections, oldBytes: JSON.stringify(oldRow) };
 }
+
+it("reads a whole connection at every await during rotation", async () => {
+  const reads: Array<[string, ReturnType<typeof getConfiguredOpenAIConnection>]> = [];
+  const { save } = rotation(step => reads.push([step, getConfiguredOpenAIConnection()]));
+  expect(await save()).toEqual({ banner: "saved" });
+  expect(reads.map(([step]) => step)).toEqual([
+    "remove", "ensure", "import", "readback", "before publish", "publish",
+  ]);
+  for (const [step, read] of reads) {
+    expect(await read, step).toMatchObject(["before publish", "publish"].includes(step) ? fresh : old);
+  }
+});
+
+it("reuses the fixed id and marks each verified copy separately", async () => {
+  const { save, clear, nango } = rotation();
+  expect(await save()).toEqual({ banner: "saved" });
+  const first = readOpenAIConnection()?.copyId;
+  expect(await save("next-key", "next-project")).toEqual({ banner: "saved" });
+  const second = readOpenAIConnection()?.copyId;
+  expect(first).toEqual(expect.any(String));
+  expect(second).toEqual(expect.any(String));
+  expect(second).not.toBe(first);
+  expect(nango.importNangoConnection.mock.calls.map(([record]) => record.connectionId))
+    .toEqual(["workspace", "workspace"]);
+  expect(nango.saveNangoConnectionRecord.mock.calls.map(([, record]) => [record.connectionId, record.metadata?.copyId]))
+    .toEqual([["workspace", first], ["workspace", second]]);
+  expect(nango.deleteNangoConnectionStrict).not.toHaveBeenCalled();
+  expect(await clear({})).toEqual({ banner: "cleared" });
+  expect(nango.removeNangoConnectionRecord.mock.calls.map(([, id]) => id)).toEqual(Array(3).fill("workspace"));
+  expect(nango.deleteNangoConnectionStrict.mock.calls).toEqual([["cinatra-openai", "workspace"]]);
+});
+
+it.each([true, false])("rechecks the pointer after reading a rotated key (local key: %s)", async local => {
+  const { save, nango, connections, rows } = rotation();
+  if (!local) rows.set("openai", { copyId: "old", projectId: old.projectId, organizationId: old.organizationId });
+  const hold = gate();
+  nango.getNangoCredentials.mockImplementationOnce(async (_, id) => {
+    await hold.pending;
+    return { apiKey: connections.get(id!) };
+  });
+  const read = getConfiguredOpenAIConnection();
+  expect(await save()).toEqual({ banner: "saved" });
+  hold.release();
+  expect(await read).toMatchObject(local ? old : fresh);
+  expect(nango.getNangoCredentials).toHaveBeenCalledTimes(local ? 2 : 3);
+});
+
+it("uses the original row if its pointer read fails after a rotation", async () => {
+  const { save, nango } = rotation();
+  const hold = gate();
+  nango.getNangoCredentials.mockImplementationOnce(async () => {
+    await hold.pending;
+    throw new Error("gone");
+  });
+  const read = getConfiguredOpenAIConnection();
+  expect(await save()).toEqual({ banner: "saved" });
+  hold.release();
+  await expect(read).resolves.toMatchObject(old);
+});
 
 async function heldRotation() {
   const host = rotation();
-  let signalRead!: () => void;
-  let release!: () => void;
-  const reading = new Promise<void>(resolve => { signalRead = resolve; });
-  const released = new Promise<void>(resolve => { release = resolve; });
-  // Hold the read after verification, before the row is written.
-  host.nango.saveNangoConnectionRecord.mockImplementationOnce(async () => {
-    host.nango.getNangoCredentials.mockImplementationOnce(async () => {
-      signalRead();
-      await released;
-      return { apiKey: newKey };
-    });
+  const reading = gate();
+  const hold = gate();
+  host.nango.getNangoCredentials.mockImplementationOnce(async () => {
+    reading.release();
+    await hold.pending;
+    return { apiKey: newKey };
   });
   const first = host.save();
-  await reading;
-  return { ...host, first, release };
+  await reading.pending;
+  return { ...host, first, release: hold.release };
 }
 
 it("refuses a competing rotation and keeps the service key and row together", async () => {
@@ -159,7 +250,8 @@ it("disconnects after a pending rotation", async () => {
   await new Promise(resolve => setTimeout(resolve, 0));
   release();
   expect(await Promise.all([first, disconnect])).toEqual([{ banner: "saved" }, { banner: "cleared" }]);
-  expect(await nango.getNangoCredentials()).toEqual({ apiKey: "" });
+  expect(nango.getPrimarySavedNangoConnection()).toBeNull();
+  expect(await getConfiguredOpenAIConnection()).toBeNull();
   expect(rows.get("openai")).not.toHaveProperty("apiKey");
 });
 
@@ -171,14 +263,23 @@ it("drops a timed out save and keeps later changes behind the running save", asy
     let outcome: unknown;
     const second = save().then(result => { outcome = result; });
     await vi.advanceTimersByTimeAsync(0);
-    await vi.advanceTimersByTimeAsync(29_999);
+    const waitingClear = clear({});
+    const hold = gate();
+    const publish = nango.saveNangoConnectionRecord.getMockImplementation()!;
+    nango.saveNangoConnectionRecord.mockImplementationOnce(async (...args) => {
+      await hold.pending;
+      await publish(...args);
+    });
+    await vi.advanceTimersByTimeAsync(29_000);
+    release();
+    await vi.advanceTimersByTimeAsync(999);
     const beforeLimit = outcome;
     await vi.advanceTimersByTimeAsync(2);
     const afterLimit = outcome;
     const disconnect = clear({});
     await vi.advanceTimersByTimeAsync(0);
     const writesWhileHeld = write.mock.calls.length;
-    release();
+    hold.release();
     const [a, , c] = await Promise.all([first, second, disconnect]);
 
     expect(a).toEqual({ banner: "saved" });
@@ -187,8 +288,9 @@ it("drops a timed out save and keeps later changes behind the running save", asy
       banner: "error",
       error: "Another change to the OpenAI connection is still running. Nothing was changed. Try again.",
     });
+    expect(await waitingClear).toEqual(afterLimit);
     expect(c).toEqual({ banner: "cleared" });
-    expect(writesWhileHeld).toBe(0);
+    expect(writesWhileHeld).toBe(1);
     expect(write).toHaveBeenCalledTimes(2);
     expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
     expect(readOpenAIConnection()?.apiKey).toBeUndefined();
@@ -329,4 +431,259 @@ it("propagates sealing failure without writing anything", () => {
   encryptSecret.mockImplementationOnce(() => { throw new Error("missing instance key"); });
   expect(() => updateOpenAIConnection({ sealedApiKey: sealOpenAIKey("fake") })).toThrow("missing instance key");
   expect(write).not.toHaveBeenCalled();
+});
+
+const removalError = { banner: "error", error: "The OpenAI connection could not be removed. Try again." };
+const storageError = { banner: "error", error: "The OpenAI API key could not be stored. Nothing was changed." };
+
+async function withinBudget(action: Promise<unknown>, ms = 5_000) {
+  await vi.advanceTimersByTimeAsync(ms);
+  return Promise.race([action, Promise.resolve("still pending")]);
+}
+
+for (const timing of ["immediate", "late", "never"]) {
+  function failingDeletion() {
+    vi.useFakeTimers();
+    const host = rotation();
+    const hold = gate();
+    host.nango.deleteNangoConnectionStrict.mockImplementationOnce(async () => {
+      if (timing !== "immediate") await hold.pending;
+      throw new Error("unconfirmed");
+    });
+    async function finish() {
+      if (timing === "late") hold.release();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    return { ...host, finish };
+  }
+
+  it(`keeps a newer rotation after a cleanup failure (${timing})`, async () => {
+    const { save, connections, nango, finish } = failingDeletion();
+    nango.getNangoCredentials.mockResolvedValueOnce({ apiKey: "mismatch" });
+    expect(await withinBudget(save(), 0)).toEqual(partial);
+    expect(await getConfiguredOpenAIConnection()).toMatchObject(fresh);
+    const next = await withinBudget(save("next-key", "next-project"));
+    expect(next).toEqual(timing === "immediate" ? { banner: "saved" } : partial);
+    await finish();
+    expect(nango.deleteNangoConnectionStrict).toHaveBeenCalledWith("cinatra-openai", "workspace");
+    expect(connections.get("workspace")).toBe(timing === "immediate" ? "next-key" : newKey);
+    if (timing !== "immediate") expect(nango.getPrimarySavedNangoConnection()).toBeNull();
+    expect(await getConfiguredOpenAIConnection()).toMatchObject({
+      apiKey: "next-key", projectId: "next-project", organizationId: fresh.organizationId,
+    });
+  });
+
+  it(`disconnects locally and reports unconfirmed deletion (${timing})`, async () => {
+    const { clear, nango, finish } = failingDeletion();
+    expect(await withinBudget(clear({}))).toMatchObject({
+      banner: "error",
+      error: "OpenAI is disconnected here. The copy of the key at the connection service may still exist.",
+    });
+    await finish();
+    expect(nango.getPrimarySavedNangoConnection()).toBeNull();
+    expect(await getConfiguredOpenAIConnection()).toBeNull();
+  });
+
+  it(`keeps the old row when writing fails and deletion fails (${timing})`, async () => {
+    const { save, write, nango, finish } = failingDeletion();
+    write.mockImplementationOnce(() => { throw new Error("write failed"); });
+    expect(await withinBudget(save(), 0)).toMatchObject(storageError);
+    expect(nango.saveNangoConnectionRecord).not.toHaveBeenCalled();
+    expect(nango.deleteNangoConnectionStrict).toHaveBeenCalledWith(
+      "cinatra-openai", nango.importNangoConnection.mock.calls[0][0].connectionId,
+    );
+    await finish();
+    expect(await getConfiguredOpenAIConnection()).toMatchObject(old);
+  });
+}
+
+it("saves locally during a late deletion and resumes imports once it ends", async () => {
+  vi.useFakeTimers();
+  const { save, clear, connections, nango } = rotation();
+  expect(await save()).toEqual({ banner: "saved" });
+  const first = nango.getPrimarySavedNangoConnection()!.connectionId;
+  const hold = gate();
+  nango.deleteNangoConnectionStrict.mockImplementationOnce(async (_, id) => {
+    await hold.pending;
+    connections.delete(id);
+  });
+  expect(await withinBudget(clear({}))).toMatchObject({ banner: "error" });
+  expect(await withinBudget(save("next-key", "next-project"))).toEqual(partial);
+  expect(await getConfiguredOpenAIConnection()).toMatchObject({ apiKey: "next-key", projectId: "next-project" });
+  expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
+  hold.release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(connections.has(first)).toBe(false);
+  expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
+  expect(await save("next-key", "next-project")).toEqual({ banner: "saved" });
+  expect(connections.get(nango.getPrimarySavedNangoConnection()!.connectionId)).toBe("next-key");
+  expect(await getConfiguredOpenAIConnection()).toMatchObject({ apiKey: "next-key", projectId: "next-project" });
+});
+
+it("queues disconnect behind a late import and its cleanup even after timeout", async () => {
+  vi.useFakeTimers();
+  const { save, clear, nango, connections } = rotation();
+  const importing = gate();
+  const cleaning = gate();
+  const drop = nango.deleteNangoConnectionStrict;
+  nango.importNangoConnection.mockImplementationOnce(async input => {
+    await importing.pending;
+    connections.set(input.connectionId, input.credentials.apiKey);
+  });
+  drop.mockImplementationOnce(async (_, id) => {
+    await cleaning.pending;
+    connections.delete(id);
+  });
+  expect(await withinBudget(save(), 30_000)).toEqual(partial);
+  expect(await withinBudget(clear({}))).toMatchObject({ banner: "error", error: expect.stringContaining("may still exist") });
+  expect(await getConfiguredOpenAIConnection()).toBeNull();
+  expect(drop).not.toHaveBeenCalled();
+  importing.release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(drop).toHaveBeenCalledTimes(1);
+  expect(connections.get("workspace")).toBe(newKey);
+  cleaning.release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(drop.mock.calls).toEqual(Array(2).fill(["cinatra-openai", "workspace"]));
+  expect(connections.size).toBe(0);
+  expect(await getConfiguredOpenAIConnection()).toBeNull();
+});
+
+it("disconnects the dialog's service id", async () => {
+  const { clear, nango, connections } = rotation();
+  connections.set("dialog", "dialog-key");
+  await nango.saveNangoConnectionRecord("openai", { providerConfigKey: "cinatra-openai", connectionId: "dialog" });
+  expect(await getConfiguredOpenAIConnection()).toMatchObject({ apiKey: "dialog-key", projectId: old.projectId });
+  expect(await clear({})).toEqual({ banner: "cleared" });
+  expect(connections.has("dialog")).toBe(false);
+  expect(await getConfiguredOpenAIConnection()).toBeNull();
+});
+
+it.each(["remove", "write"])("stops disconnect on local failure at %s", async step => {
+  const { clear, write, nango } = rotation();
+  if (step === "remove") nango.removeNangoConnectionRecord.mockRejectedValueOnce(new Error("remove failed"));
+  else write.mockImplementationOnce(() => { throw new Error("write failed"); });
+  nango.isNangoConfigured.mockReturnValue(false);
+  expect(await clear({})).toMatchObject(removalError);
+  if (step === "remove") {
+    expect(write).not.toHaveBeenCalled();
+    expect(nango.getPrimarySavedNangoConnection()?.connectionId).toBe("workspace");
+  }
+  expect(nango.deleteNangoConnectionStrict).not.toHaveBeenCalled();
+  expect(await getConfiguredOpenAIConnection()).toMatchObject(old);
+  expect(await clear({})).toEqual({ banner: "cleared" });
+  expect(nango.deleteNangoConnectionStrict).toHaveBeenCalledWith("cinatra-openai", "workspace");
+  expect(await getConfiguredOpenAIConnection()).toBeNull();
+});
+
+it("leaves the service untouched on a settings-only write failure", async () => {
+  const { save, write, nango } = rotation();
+  write.mockImplementationOnce(() => { throw new Error("write failed"); });
+  expect(await save("")).toEqual({ banner: "error", error: "Unable to save the OpenAI settings." });
+  expect(nango.importNangoConnection).not.toHaveBeenCalled();
+  expect(nango.removeNangoConnectionRecord).not.toHaveBeenCalled();
+  expect(nango.deleteNangoConnectionStrict).not.toHaveBeenCalled();
+  expect(await getConfiguredOpenAIConnection()).toMatchObject(old);
+});
+
+it("removes the previous pointer even when the service is disabled", async () => {
+  const { save, nango } = rotation();
+  nango.isNangoConfigured.mockReturnValue(false);
+  expect(await save()).toEqual({ banner: "saved" });
+  expect(nango.getPrimarySavedNangoConnection()).toBeNull();
+  expect(await getConfiguredOpenAIConnection()).toMatchObject(fresh);
+});
+
+it("stops before import if the old pointer cannot be removed", async () => {
+  const { save, nango, connections } = rotation();
+  nango.removeNangoConnectionRecord.mockRejectedValueOnce(new Error("failed"));
+  expect(await save()).toMatchObject({ banner: "error", error: expect.stringContaining("could not be cleared") });
+  expect(nango.ensureNangoIntegration).not.toHaveBeenCalled();
+  expect([...connections.values()]).toEqual([old.apiKey]);
+  expect(await getConfiguredOpenAIConnection()).toMatchObject(old);
+});
+
+it("falls back to the new row when publishing its pointer fails", async () => {
+  const { save, nango, connections } = rotation();
+  nango.saveNangoConnectionRecord.mockRejectedValueOnce(new Error("failed"));
+  expect(await save()).toEqual(partial);
+  expect(connections.size).toBe(0);
+  expect(await getConfiguredOpenAIConnection()).toMatchObject(fresh);
+});
+
+it.each(["save", "disconnect"])("ignores a pointer published after another %s", async change => {
+  vi.useFakeTimers();
+  const { save, clear, nango } = rotation();
+  const hold = gate();
+  const publish = nango.saveNangoConnectionRecord.getMockImplementation()!;
+  nango.saveNangoConnectionRecord.mockImplementationOnce(async (...args) => {
+    await hold.pending;
+    await publish(...args);
+  });
+  nango.deleteNangoConnectionStrict.mockRejectedValue(new Error("still present"));
+  expect(await withinBudget(save())).toEqual(partial);
+  if (change === "save") expect(await save("next-key", "next-project")).toEqual({ banner: "saved" });
+  else expect(await clear({})).toMatchObject({ banner: "error", error: expect.stringContaining("may still exist") });
+  hold.release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(nango.getPrimarySavedNangoConnection()?.metadata?.copyId).toBe(
+    nango.saveNangoConnectionRecord.mock.calls[0][1].metadata?.copyId,
+  );
+  nango.getNangoCredentials.mockClear();
+  const read = await getConfiguredOpenAIConnection();
+  expect(nango.getNangoCredentials).not.toHaveBeenCalled();
+  if (change === "save") expect(read).toMatchObject({ apiKey: "next-key", projectId: "next-project" });
+  else expect(read).toBeNull();
+});
+
+it.each(["ensure", "import", "readback"])("bounds verification at %s and cleans up late work", async step => {
+  vi.useFakeTimers();
+  const { save, nango, connections } = rotation();
+  const hold = gate();
+  nango.ensureNangoIntegration.mockImplementationOnce(async () => {
+    if (step === "ensure") await hold.pending;
+    else await new Promise(resolve => setTimeout(resolve, 10_000));
+    return {};
+  });
+  if (step === "import") nango.importNangoConnection.mockImplementationOnce(async input => {
+    await hold.pending;
+    connections.set(input.connectionId, input.credentials.apiKey);
+  });
+  if (step === "readback") nango.getNangoCredentials.mockImplementationOnce(async () => {
+    await hold.pending;
+    return { apiKey: newKey };
+  });
+  expect(await withinBudget(save(), 30_000)).toEqual(partial);
+  expect(await getConfiguredOpenAIConnection()).toMatchObject(fresh);
+  expect(await withinBudget(save("next-key", "next-project"))).toEqual(partial);
+  expect(await getConfiguredOpenAIConnection()).toMatchObject({ apiKey: "next-key", projectId: "next-project" });
+  expect(nango.deleteNangoConnectionStrict).not.toHaveBeenCalled();
+  hold.release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(nango.importNangoConnection).toHaveBeenCalledTimes(step === "ensure" ? 0 : 1);
+  expect([...connections.values()]).toEqual(step === "ensure" ? [old.apiKey] : []);
+  expect(await getConfiguredOpenAIConnection()).toMatchObject({ apiKey: "next-key", projectId: "next-project" });
+});
+
+it("keeps the row and pointer on a disconnect removal timeout", async () => {
+  vi.useFakeTimers();
+  const { clear, nango, write } = rotation();
+  nango.removeNangoConnectionRecord.mockImplementationOnce(() => new Promise(() => {}));
+  expect(await withinBudget(clear({}))).toMatchObject(removalError);
+  expect(write).not.toHaveBeenCalled();
+  expect(nango.deleteNangoConnectionStrict).not.toHaveBeenCalled();
+  expect(nango.getPrimarySavedNangoConnection()?.connectionId).toBe("workspace");
+  expect(await getConfiguredOpenAIConnection()).toMatchObject(old);
+});
+
+it("discards an import that stored the key before rejecting", async () => {
+  const { save, nango, connections } = rotation();
+  nango.importNangoConnection.mockImplementationOnce(async input => {
+    connections.set(input.connectionId, input.credentials.apiKey);
+    throw new Error("unconfirmed");
+  });
+  expect(await save()).toEqual(partial);
+  expect(nango.saveNangoConnectionRecord).not.toHaveBeenCalled();
+  expect(connections.size).toBe(0);
+  expect(await getConfiguredOpenAIConnection()).toMatchObject(fresh);
 });

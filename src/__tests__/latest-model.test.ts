@@ -108,7 +108,9 @@ async function startProcess() {
   const services: Record<string, unknown> = {
     "@cinatra-ai/host:secrets-codec": codec,
     "@cinatra-ai/host:connector-config": {
-      read: () => row.apiKey === undefined ? row : { ...row, apiKey: codec.encryptSecret(row.apiKey) },
+      read: () => ({
+        copyId: "c", ...row, apiKey: row.apiKey === undefined ? undefined : codec.encryptSecret(row.apiKey),
+      }),
       write: (_id: string, value: Omit<Row, "apiKey"> & { apiKey?: ReturnType<typeof codec.encryptSecret> }) => {
         const { apiKey, ...settings } = value;
         row = apiKey ? { ...settings, apiKey: codec.decryptSecret(apiKey) } : settings;
@@ -119,13 +121,13 @@ async function startProcess() {
     "@cinatra-ai/host:extension-action-guard": { require: async () => {} },
     "nango-system": {
       isNangoConfigured: () => serviceKey !== null,
-      getPrimarySavedNangoConnection: () => ({ providerConfigKey: "p", connectionId: "c" }),
+      getPrimarySavedNangoConnection: () => ({ providerConfigKey: "p", connectionId: "c", metadata: { copyId: "c" } }),
       // Answers from its cache, when that holds a key, unless the caller asks for a fresh read.
       getNangoCredentials: async (_provider: string, _connection: string, opts?: { forceRefresh?: boolean }) => ({
         apiKey: opts?.forceRefresh ? serviceKey : (cachedServiceKey ?? serviceKey),
       }),
-      deleteNangoConnection: async () => {},
-      clearNangoConnectionRecords: async () => {},
+      deleteNangoConnectionStrict: async () => {},
+      removeNangoConnectionRecord: async () => {},
       providerConfigKeys: {},
       connectionIds: {},
     },

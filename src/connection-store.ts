@@ -33,7 +33,7 @@ function readRow(): StoredConnection | null {
   if (isSealedSecret(apiKey)) {
     row.apiKey = { ciphertext: apiKey.ciphertext, iv: apiKey.iv };
   }
-  for (const field of ["projectId", "organizationId", "defaultModel", "lastValidatedAt"] as const) {
+  for (const field of ["copyId", "projectId", "organizationId", "defaultModel", "lastValidatedAt"] as const) {
     if (typeof value[field] === "string") row[field] = value[field];
   }
   if (serviceTier === "default" || serviceTier === "flex" || serviceTier === "priority") {
@@ -73,7 +73,11 @@ export function readOpenAIConnection(): OpenAIConnection | null {
 export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   const deps = getOpenAIDeps();
   const row = readRow() ?? {};
-  if (input.sealedApiKey !== undefined) row.apiKey = requireSealedKey(input.sealedApiKey);
+  if (input.sealedApiKey !== undefined) {
+    row.apiKey = requireSealedKey(input.sealedApiKey);
+    if (input.copyId) row.copyId = input.copyId;
+    else delete row.copyId;
+  }
   for (const field of ["projectId", "organizationId", "defaultModel"] as const) {
     if (input[field] !== undefined) row[field] = input[field];
   }
@@ -88,6 +92,7 @@ export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
 export function clearOpenAIConnection(): void {
   const row = readRow() ?? {};
   delete row.apiKey;
+  delete row.copyId;
   delete row.projectId;
   delete row.organizationId;
   delete row.lastValidatedAt;

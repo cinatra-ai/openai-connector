@@ -1,31 +1,13 @@
-// saveConnection ORDERING (finding 1, highest-risk behaviour change): the
-// credential is validated against the real OpenAI API BEFORE it is persisted, so
-//   - a validation failure PREVENTS the Nango sync (and the DB write);
-//   - on success the Nango pointer is committed (sync) BEFORE the DB update.
-// This closes the "validates AFTER syncing to Nango" hole where an invalid /
-// unverifiable credential could leave a readable pointer behind.
-//
-// cinatra#2094 F9 amends ONE of these. A Nango sync failure used to prevent the
-// DB write, which bricked the wizard's key save whenever the connection service
-// was configured but unreachable — while the SAME save succeeds when the service
-// is merely ABSENT. The property that has to hold is "no UNVERIFIED credential is
-// REACHABLE", and the read path is gated on the LOCAL POINTER; so a sync failure
-// now CLEARS THE POINTER (fail-closed if that clear itself fails) and the
-// live-validated credential still persists to the DB store. The tests below pin
-// all three arms: pointer neutralized, save completed, and the fail-closed refusal
-// when the pointer cannot be cleared.
-
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const idx = vi.hoisted(() => ({
   listAvailableOpenAIModels: vi.fn(async () => ["gpt-5.5"]),
-  syncOpenAIConnectionToNango: vi.fn(async () => {}),
+  syncOpenAIConnectionToNango: vi.fn(async () => ({ connectionId: "workspace", providerConfigKey: "p", metadata: { copyId: "new" } })),
   getConfiguredOpenAIConnection: vi.fn(async () => ({ apiKey: "sk-live", defaultModel: "gpt-5.5" })),
   getDefaultOpenAIServiceTier: vi.fn(() => "default"),
-  clearOpenAIConnectionFromNango: vi.fn(async () => {}),
 }));
 
-vi.mock("../index", () => idx);
+vi.mock("../index", async () => ({ ...await vi.importActual<typeof import("../index")>("../index"), ...idx }));
 
 // Next's redirect() throws a NEXT_REDIRECT; model it as a throw carrying the URL
 // so the test can classify success vs error redirects.
@@ -54,7 +36,9 @@ vi.mock("../connection-store", () => ({
 const createNotification = vi.fn(
   async (_input: Parameters<OpenAIConnectorDeps["createNotification"]>[0]) => {},
 );
-const clearConnectionRecords = vi.fn(async (_connectorKey: string) => {});
+const removeConnectionRecord = vi.fn(async (_connectorKey: string, _id: string) => {});
+const deleteConnectionStrict = vi.fn(async () => {});
+const saveConnectionRecord = vi.fn(async () => {});
 
 let stored: { apiKey?: string; projectId?: string };
 
@@ -64,8 +48,12 @@ function installDeps() {
     createNotification,
     nango: {
       isConfigured: () => true,
-      // The LOCAL pointer clear — the read gate F9's degrade path must neutralize.
-      clearConnectionRecords: (connectorKey: string) => clearConnectionRecords(connectorKey),
+      getPrimarySavedConnection: () => ({ providerConfigKey: "p", connectionId: "old" }),
+      clearConnectionRecords: removeConnectionRecord,
+      deleteConnection: deleteConnectionStrict,
+      removeConnectionRecord,
+      deleteConnectionStrict,
+      saveConnectionRecord,
     },
   } as unknown as OpenAIConnectorDeps;
   registerOpenAIConnector(deps);
@@ -126,9 +114,8 @@ describe("saveConnection — validate-before-persist ordering", () => {
 
     // The read gate is neutralized: no pointer survives, so no unverified
     // credential can resolve through the connection service.
-    expect(clearConnectionRecords).toHaveBeenCalledWith("openai");
-    // Best-effort remote cleanup was attempted too.
-    expect(idx.clearOpenAIConnectionFromNango).toHaveBeenCalledTimes(1);
+    expect(removeConnectionRecord).toHaveBeenCalledWith("openai", "old");
+    expect(deleteConnectionStrict).not.toHaveBeenCalled();
     // And the live-validated credential IS persisted.
     expect(updateOpenAIConnection).toHaveBeenCalledTimes(1);
     // Reported, never silent — and as a WARNING, not a plain success.
@@ -137,7 +124,7 @@ describe("saveConnection — validate-before-persist ordering", () => {
     expect(notification?.body).toContain("connection service");
     // Worded for what is actually KNOWN: the remote copy is UNCONFIRMED, never
     // asserted absent (the import can commit before its response is torn, and the
-    // remote delete is best-effort + time-bounded).
+    // remote delete is best-effort).
     expect(notification?.body).toMatch(/could not be confirmed/i);
     expect(notification?.body).toMatch(/may or may not remain/i);
     expect(notification?.body).not.toMatch(/no connection-service credential is stored/i);
@@ -147,10 +134,9 @@ describe("saveConnection — validate-before-persist ordering", () => {
 
   it("F9: a BLACKHOLING connection service cannot stall the save behind cleanup", async () => {
     idx.listAvailableOpenAIModels.mockResolvedValueOnce(["gpt-5.5"]);
-    idx.syncOpenAIConnectionToNango.mockRejectedValueOnce(new Error("read ECONNRESET"));
-    // Cleanup that never settles — the shape of a service that accepts and never
-    // answers. The save must still complete, on the bounded race.
-    idx.clearOpenAIConnectionFromNango.mockImplementationOnce(() => new Promise(() => {}));
+    saveConnectionRecord.mockRejectedValueOnce(new Error("write failed"));
+    let finish!: () => void;
+    deleteConnectionStrict.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
 
     vi.useFakeTimers();
     try {
@@ -158,9 +144,11 @@ describe("saveConnection — validate-before-persist ordering", () => {
       const settled = expect(pending).rejects.toMatchObject({
         redirectUrl: "/configuration/llm?notice=openai-connection-service-not-synced",
       });
-      await vi.advanceTimersByTimeAsync(6_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deleteConnectionStrict).toHaveBeenCalledTimes(1);
       await settled;
     } finally {
+      finish();
       vi.useRealTimers();
     }
     expect(updateOpenAIConnection).toHaveBeenCalledTimes(1);
@@ -174,16 +162,13 @@ describe("saveConnection — validate-before-persist ordering", () => {
     await expect(actions.saveConnection(formData({ apiKey: "sk-x" }))).rejects.toMatchObject({
       redirectUrl: "/configuration/llm?notice=openai-connection-service-not-synced",
     });
-    // The sync's own rollback already deleted the remote connection on a
-    // mismatch; clearing the pointer here is what makes it UNREACHABLE either way.
-    expect(clearConnectionRecords).toHaveBeenCalledWith("openai");
+    expect(removeConnectionRecord).toHaveBeenCalledWith("openai", "old");
     expect(updateOpenAIConnection).toHaveBeenCalledTimes(1);
   });
 
   it("F9: FAIL-CLOSED — if the pointer cannot be cleared, nothing is saved", async () => {
     idx.listAvailableOpenAIModels.mockResolvedValueOnce(["gpt-5.5"]);
-    idx.syncOpenAIConnectionToNango.mockRejectedValueOnce(new Error("read ECONNRESET"));
-    clearConnectionRecords.mockRejectedValueOnce(new Error("config store unavailable"));
+    removeConnectionRecord.mockRejectedValueOnce(new Error("config store unavailable"));
 
     await expect(actions.saveConnection(formData({ apiKey: "sk-x" }))).rejects.toMatchObject({
       redirectUrl: expect.stringContaining("error="),
@@ -191,7 +176,8 @@ describe("saveConnection — validate-before-persist ordering", () => {
     // A pointer we could not clear may still resolve an unverified credential, so
     // the save is REFUSED — the pre-F9 posture, kept for exactly this case.
     expect(updateOpenAIConnection).not.toHaveBeenCalled();
-    expect(idx.clearOpenAIConnectionFromNango).not.toHaveBeenCalled();
+    expect(idx.syncOpenAIConnectionToNango).not.toHaveBeenCalled();
+    expect(deleteConnectionStrict).not.toHaveBeenCalled();
   });
 
   // codex round 2: a pointer clear that never SETTLES is the same hazard as one
@@ -199,8 +185,7 @@ describe("saveConnection — validate-before-persist ordering", () => {
   // exists to un-brick — so the budget expiring counts as a FAILED clear.
   it("F9: a WEDGED pointer clear cannot hang the save, and fails closed", async () => {
     idx.listAvailableOpenAIModels.mockResolvedValueOnce(["gpt-5.5"]);
-    idx.syncOpenAIConnectionToNango.mockRejectedValueOnce(new Error("read ECONNRESET"));
-    clearConnectionRecords.mockImplementationOnce(() => new Promise(() => {}));
+    removeConnectionRecord.mockImplementationOnce(() => new Promise(() => {}));
 
     vi.useFakeTimers();
     try {
@@ -214,7 +199,8 @@ describe("saveConnection — validate-before-persist ordering", () => {
       vi.useRealTimers();
     }
     expect(updateOpenAIConnection).not.toHaveBeenCalled();
-    expect(idx.clearOpenAIConnectionFromNango).not.toHaveBeenCalled();
+    expect(idx.syncOpenAIConnectionToNango).not.toHaveBeenCalled();
+    expect(deleteConnectionStrict).not.toHaveBeenCalled();
   });
 
   // codex round 2: the reason is the connection service's OWN error text, and
@@ -251,6 +237,7 @@ describe("saveConnection — validate-before-persist ordering", () => {
   it("a new key that the connection service has taken is saved whole, also when another person saved meanwhile", async () => {
     idx.syncOpenAIConnectionToNango.mockImplementationOnce(async () => {
       stored = { apiKey: "sk-other", projectId: "proj_2" };
+      return { connectionId: "workspace", providerConfigKey: "p", metadata: { copyId: "new" } };
     });
     await expect(actions.saveConnection(formData({ apiKey: "sk-x", projectId: "proj_1" }))).rejects.toMatchObject({
       redirectUrl: "/configuration/llm",
@@ -260,22 +247,22 @@ describe("saveConnection — validate-before-persist ordering", () => {
     }));
   });
 
-  it("on success, validation runs first, the Nango pointer is committed BEFORE the DB update", async () => {
+  it("on success, validation runs first, the Nango pointer is committed AFTER the DB update", async () => {
     idx.listAvailableOpenAIModels.mockResolvedValueOnce(["gpt-5.5"]);
-    idx.syncOpenAIConnectionToNango.mockResolvedValueOnce(undefined);
     await expect(actions.saveConnection(formData({ apiKey: "sk-good" }))).rejects.toMatchObject({
       redirectUrl: "/configuration/llm",
     });
     expect(idx.listAvailableOpenAIModels).toHaveBeenCalledTimes(1);
     expect(idx.syncOpenAIConnectionToNango).toHaveBeenCalledTimes(1);
     expect(updateOpenAIConnection).toHaveBeenCalledTimes(1);
-    // The saved key is not asked for before the new one is stored: the service that keeps
-    // it can be out of reach.
-    expect(idx.getConfiguredOpenAIConnection.mock.invocationCallOrder[0]).toBeGreaterThan(
-      idx.syncOpenAIConnectionToNango.mock.invocationCallOrder[0],
+    expect(idx.getConfiguredOpenAIConnection).not.toHaveBeenCalled();
+    expect(updateOpenAIConnection.mock.invocationCallOrder[0]).toBeLessThan(
+      saveConnectionRecord.mock.invocationCallOrder[0],
     );
-    // validate -> sync -> DB update
     expect(idx.listAvailableOpenAIModels.mock.invocationCallOrder[0]).toBeLessThan(
+      removeConnectionRecord.mock.invocationCallOrder[0],
+    );
+    expect(removeConnectionRecord.mock.invocationCallOrder[0]).toBeLessThan(
       idx.syncOpenAIConnectionToNango.mock.invocationCallOrder[0],
     );
     expect(idx.syncOpenAIConnectionToNango.mock.invocationCallOrder[0]).toBeLessThan(

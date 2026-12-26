@@ -148,12 +148,12 @@ function buildHostBoundDeps(ctx: ExtensionHostContext): OpenAIConnectorDeps {
         nango().getNangoCredentials(providerConfigKey, connectionId, opts),
       saveConnectionRecord: (connectorKey, record, opts) =>
         nango().saveNangoConnectionRecord(connectorKey, record, opts),
-      deleteConnection: (providerConfigKey, connectionId) =>
-        nango().deleteNangoConnection(providerConfigKey, connectionId),
-      clearConnectionRecords: (connectorKey) => nango().clearNangoConnectionRecords(connectorKey),
-      // Vendor identity is OPEN at the SDK (#12): the surface's key maps are
-      // `Record<string, string>` (no SDK-frozen union), so this connector
-      // projects ITS OWN key out of the open map at the boundary.
+      deleteConnectionStrict: (providerConfigKey, connectionId) =>
+        (nango() as NangoSystemSurface & {
+          deleteNangoConnectionStrict(providerConfigKey: string, connectionId: string): Promise<void>;
+        }).deleteNangoConnectionStrict(providerConfigKey, connectionId),
+      removeConnectionRecord: (connectorKey, connectionId) =>
+        nango().removeNangoConnectionRecord(connectorKey, connectionId),
       get providerConfigKeys() {
         return { openai: nango().providerConfigKeys.openai };
       },
