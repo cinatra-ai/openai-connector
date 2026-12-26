@@ -33,6 +33,7 @@ const {
 }));
 
 vi.mock("../index", () => ({
+  OPENAI_SERVICE_TIER_OPTIONS: [],
   listAvailableOpenAIModels: listAvailableOpenAIModelsMock,
   filterSelectableOpenAIModels: filterSelectableOpenAIModelsMock,
   getConfiguredOpenAIConnection: getConfiguredOpenAIConnectionMock,
@@ -41,8 +42,8 @@ vi.mock("../index", () => ({
   resolveOpenAIDefaultModel: vi.fn(async (c: { defaultModel?: string }) => c.defaultModel ?? "gpt-6.3-astra"),
 }));
 
-const { readOpenAIConnectionMock } = vi.hoisted(() => ({
-  readOpenAIConnectionMock: vi.fn(() => ({
+const { settingsOfMock } = vi.hoisted(() => ({
+  settingsOfMock: vi.fn(() => ({
     projectId: "proj_1",
     organizationId: "org_1",
     serviceTier: "flex" as const,
@@ -51,9 +52,8 @@ const { readOpenAIConnectionMock } = vi.hoisted(() => ({
   })),
 }));
 
-vi.mock("../connection-store", () => ({
-  readOpenAIConnection: readOpenAIConnectionMock,
-}));
+vi.mock("../connection-changes", () => ({ savedPointer: () => null }));
+vi.mock("../connection-store", () => ({ settingsOf: settingsOfMock }));
 
 import { registerOpenAIUiActions } from "../register-ui-actions";
 
@@ -101,7 +101,7 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
   it("registers exactly the connector's declared action ids", () => {
     const { uiActions } = makeHarness();
     expect(uiActions.map((a) => a.id).sort()).toEqual(
-      ["clearConnection", "connectionStatus", "currentConfig", "listModels", "saveConnection"].sort(),
+      ["clearConnection", "connectionStatus", "currentConfig", "listModels", "listServiceTiers", "saveConnection"].sort(),
     );
   });
 
@@ -116,7 +116,7 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
   it("registration does NOT eagerly call the host (probe-safe)", () => {
     makeHarness();
     expect(listAvailableOpenAIModelsMock).not.toHaveBeenCalled();
-    expect(readOpenAIConnectionMock).not.toHaveBeenCalled();
+    expect(settingsOfMock).not.toHaveBeenCalled();
   });
 
   it("listModels manage-gates FIRST, then returns the SELECTABLE models (mini/nano excluded) as {value,label}", async () => {
@@ -160,7 +160,7 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
     });
     const { get } = makeHarness({ requireManage });
     await expect(get("currentConfig").handler({})).rejects.toThrow(/manage tier required/);
-    expect(readOpenAIConnectionMock).not.toHaveBeenCalled();
+    expect(settingsOfMock).not.toHaveBeenCalled();
   });
 
   it("currentConfig manage-gates, returns persisted values, and NEVER returns the apiKey (write-only secret)", async () => {
@@ -233,7 +233,7 @@ describe("registerOpenAIUiActions — schema-config named actions", () => {
   });
 
   it("currentConfig shows \"Latest\" for a connection without a chosen model", async () => {
-    readOpenAIConnectionMock.mockReturnValueOnce({ defaultModel: "" } as never);
+    settingsOfMock.mockReturnValueOnce({ defaultModel: "" } as never);
     const { get } = makeHarness();
     expect(await get("currentConfig").handler({})).toMatchObject({ defaultModel: "latest" });
   });

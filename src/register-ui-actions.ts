@@ -33,9 +33,11 @@ import {
   getDefaultOpenAIServiceTier,
   getOpenAIAPIStatus,
   listAvailableOpenAIModels,
+  OPENAI_SERVICE_TIER_OPTIONS,
   resolveOpenAIDefaultModel,
 } from "./index";
-import { readOpenAIConnection } from "./connection-store";
+import { savedPointer } from "./connection-changes";
+import { settingsOf } from "./connection-store";
 import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import type { OpenAIManageGuard } from "./actions-core";
@@ -183,6 +185,18 @@ export function registerOpenAIUiActions(
     },
   });
 
+  // The saved tier comes first for the same reason as the saved model above.
+  ctx.ui.registerAction({
+    id: "listServiceTiers",
+    handler: async (): Promise<{ options: Array<{ value: string; label: string }> }> => {
+      await requireManage();
+      const saved = settingsOf(savedPointer()?.metadata).serviceTier;
+      return {
+        options: [...OPENAI_SERVICE_TIER_OPTIONS].sort((a, b) => Number(b.value === saved) - Number(a.value === saved)),
+      };
+    },
+  });
+
   ctx.ui.registerAction({
     id: "connectionStatus",
     handler: async (): Promise<{ connected: true; ready: true }> => {
@@ -205,13 +219,14 @@ export function registerOpenAIUiActions(
     id: "currentConfig",
     handler: async (): Promise<Record<string, string>> => {
       await requireManage();
-      const connection = readOpenAIConnection();
+      // An unreadable record is an error: the page must not show the defaults as saved values.
+      const connection = settingsOf(savedPointer()?.metadata);
       const out: Record<string, string> = {};
       // Connection (apiKey deliberately omitted — write-only).
-      if (connection?.projectId) out.projectId = connection.projectId;
-      if (connection?.organizationId) out.organizationId = connection.organizationId;
-      out.serviceTier = connection?.serviceTier ?? getDefaultOpenAIServiceTier();
-      out.defaultModel = connection?.defaultModel || LATEST_MODEL_OPTION;
+      if (connection.projectId) out.projectId = connection.projectId;
+      if (connection.organizationId) out.organizationId = connection.organizationId;
+      out.serviceTier = connection.serviceTier ?? getDefaultOpenAIServiceTier();
+      out.defaultModel = connection.defaultModel || LATEST_MODEL_OPTION;
       return out;
     },
   });

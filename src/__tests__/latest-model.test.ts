@@ -461,7 +461,7 @@ describe("the default model of a connection without a chosen model", () => {
       expect(api.callOpenAIResponsesDetailed({ system: "s", user: "u" })).rejects.toThrow(unreadable),
       expect(api.executeOpenAIResponsesRequest({ requestBody: {} })).rejects.toThrow(unreadable),
       expect(uiAction("saveConnection")).resolves.toMatchObject({
-        banner: "error", message: "Unable to save the OpenAI settings. Nothing was changed.",
+        banner: "error", message: "The saved OpenAI key could not be read. Enter the key again.",
       }),
     ]);
     await vi.advanceTimersByTimeAsync(5_000);
@@ -587,11 +587,11 @@ describe("a save without a new key", () => {
     expect(new Set(listReads)).toEqual(new Set(["Bearer made-up-service-key"]));
   });
 
-  it("reports a settings failure when the service rejects the read", async () => {
+  it("says that the key is missing when the service rejects the read", async () => {
     const deps = (await import("../index")).getOpenAIDeps();
     vi.spyOn(deps.nango, "getCredentials").mockRejectedValue(new Error("no such key: made-up-key"));
     expect(await uiAction("saveConnection", { defaultModel: "gpt-6.2-sol" })).toMatchObject({
-      message: "Unable to save the OpenAI settings. Nothing was changed.",
+      message: "The saved OpenAI key could not be read. Enter the key again.",
     });
     expect(row.defaultModel).toBe("");
   });
@@ -806,7 +806,7 @@ describe("an error of OpenAI", () => {
     vi.spyOn(deps.nango, "getCredentials").mockRejectedValue(new Error("no such key: made-up-key"));
     await expect(uiAction("listModels")).rejects.toThrow(/^The saved OpenAI key could not be read\.$/);
     row = {};
-    const unchecked = "Unable to save the OpenAI settings. Nothing was changed.";
+    const unchecked = "The saved OpenAI key could not be read. Enter the key again.";
     expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: unchecked, message: unchecked });
     row = { defaultModel: "" };
     expect(await uiAction("saveConnection", {})).toEqual({ banner: "error", error: unchecked, message: unchecked });

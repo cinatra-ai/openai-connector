@@ -55,13 +55,11 @@ describe("openai-connector cinatra.configSchema", () => {
     expect(byKey(setupFields, "projectId")?.kind).toBe("text");
     expect(byKey(setupFields, "organizationId")?.kind).toBe("text");
 
-    // service tier is a static select with the three OpenAI tiers, default "default".
-    const tier = byKey(setupFields, "serviceTier") as { kind: string; defaultValue?: string; options?: Array<{ value: string }> };
-    expect(tier.kind).toBe("select");
-    expect(tier.defaultValue).toBe("default");
-    expect(tier.options?.map((o) => o.value)).toEqual(
-      expect.arrayContaining(["default", "flex", "priority"]),
-    );
+    // The tiers come from an action with the saved one first. A declared default
+    // would replace it on a page that could not load the saved values.
+    const tier = byKey(setupFields, "serviceTier") as { kind: string; defaultValue?: string; optionsAction?: string };
+    expect(tier).toMatchObject({ kind: "dynamic-select-options", optionsAction: "listServiceTiers" });
+    expect(tier.defaultValue).toBeUndefined();
 
     // defaultModel is ACTION-SOURCED (fetches the live model list).
     const model = byKey(setupFields, "defaultModel") as { kind: string; optionsAction?: string };

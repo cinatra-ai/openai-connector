@@ -79,7 +79,7 @@ export async function startSave(typed?: string) {
   const disconnects = changes.disconnects;
   const previous = savedPointer(typed ? unreadable : notSaved);
   const apiKey = typed || (previous && await readKey(previous, { forceRefresh: true }));
-  if (!apiKey) throw new ConnectionChangeError(previous ? notSaved : "OpenAI is not connected.");
+  if (!apiKey) throw new ConnectionChangeError(previous ? `${unreadable} Enter the key again.` : "OpenAI is not connected.");
   const serviceFailure = typed ? notTaken : notSaved;
   return { disconnects, previous, apiKey, serviceFailure, settings: settingsOf(previous?.metadata) };
 }

@@ -123,6 +123,7 @@ function setup(initial: "saved" | "dialog" | "empty" = "saved") {
   return {
     modes, copies, nango, check, resume: () => resume(), row: () => row, pointer: () => pointer,
     save: handlers.saveConnection, clear: handlers.clearConnection, current: handlers.currentConfig,
+    tiers: async () => ((await handlers.listServiceTiers()) as { options: Array<{ value: string }> }).options.map(o => o.value),
     rewrite() {
       const { apiKey: _, ...record } = copies.get(address(pointer!))!;
       pointer = structuredClone(record);
@@ -325,12 +326,14 @@ it("times out an unreadable key without changing the connection", async () => {
   await s.check(old, [old.apiKey]);
 });
 
-it("ignores malformed metadata and tolerates a missing extension on settings pages", async () => {
+it("ignores malformed metadata and tolerates a missing extension", async () => {
   const s = setup();
   s.pointer()!.metadata = { projectId: 1, defaultModel: {}, availableModels: ["x", 1], serviceTier: false };
   expect(readOpenAIConnection()).toEqual({});
-  s.nango.getPrimarySavedConnection = () => { throw secret; };
   expect(await s.current()).toEqual({ defaultModel: "latest", serviceTier: "default" });
+  s.nango.getPrimarySavedConnection = () => { throw secret; };
+  // The host shows an empty form then.
+  await expect(s.current()).rejects.toThrow(unreadable);
   expect(getOpenAILoggingSettings().enabled).toBe(false);
   expect(isOpenAIConnectionReady({ lastValidatedAt: "then" })).toBe(false);
   expect(await read()).toBeNull();
@@ -416,6 +419,25 @@ it.each(["ensure", "import", "read"] as const)("reports a settings failure at %s
   s.modes[step] = "reject";
   expect(await s.save({ serviceTier: "priority" })).toEqual(failure(notSaved));
   await s.check(old, [old.apiKey]);
+});
+
+it.each(["flex", "priority"])("keeps %s when the page could not load the saved values", async tier => {
+  const s = setup();
+  s.pointer()!.metadata!.serviceTier = tier;
+  // The page then selects the first option, or sends nothing when the list failed too.
+  const [first] = await s.tiers();
+  expect(first).toBe(tier);
+  for (const serviceTier of [first, ""]) {
+    expect(await s.save({ serviceTier })).toEqual(saved);
+    expect((await read())?.serviceTier).toBe(tier);
+  }
+  vi.spyOn(s.nango, "getPrimarySavedConnection").mockImplementation(() => { throw new Error(); });
+  await expect(s.tiers()).rejects.toThrow(unreadable);
+  await expect(s.current()).rejects.toThrow(unreadable);
+});
+
+it("lists Standard first without a connection", async () => {
+  expect(await setup("empty").tiers()).toEqual(["default", "flex", "priority"]);
 });
 
 it("does not echo a key pasted into a model field", async () => {
