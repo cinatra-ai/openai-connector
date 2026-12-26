@@ -45,6 +45,7 @@ import {
 const updateOpenAIConnection = vi.hoisted(() => vi.fn());
 vi.mock("../connection-store", () => ({
   readOpenAIConnection: () => stored,
+  sealOpenAIKey: (key: string) => ({ ciphertext: `sealed-${key}`, iv: "iv" }),
   updateOpenAIConnection,
 }));
 // Typed param (the deps contract's own notification payload) so
@@ -254,7 +255,9 @@ describe("saveConnection — validate-before-persist ordering", () => {
     await expect(actions.saveConnection(formData({ apiKey: "sk-x", projectId: "proj_1" }))).rejects.toMatchObject({
       redirectUrl: "/configuration/llm",
     });
-    expect(updateOpenAIConnection).toHaveBeenCalledWith(expect.objectContaining({ apiKey: "sk-x", projectId: "proj_1" }));
+    expect(updateOpenAIConnection).toHaveBeenCalledWith(expect.objectContaining({
+      sealedApiKey: { ciphertext: "sealed-sk-x", iv: "iv" }, projectId: "proj_1",
+    }));
   });
 
   it("on success, validation runs first, the Nango pointer is committed BEFORE the DB update", async () => {

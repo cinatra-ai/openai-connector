@@ -10,6 +10,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isSealedSecret(value: unknown): value is SealedSecret {
+  return isRecord(value) && typeof value.ciphertext === "string" && typeof value.iv === "string";
+}
+
+function requireSealedKey(value: unknown): SealedSecret {
+  if (!isSealedSecret(value)) throw new TypeError("Expected a sealed OpenAI key.");
+  return value;
+}
+
+export function sealOpenAIKey(apiKey: string): SealedSecret {
+  return requireSealedKey(getOpenAIDeps().encryptSecret(apiKey, KEY_AAD));
+}
+
 // Keep the sealed key and unset preferences intact across unrelated writes.
 function readRow(): StoredConnection | null {
   const value = getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(ROW_ID, null);
@@ -17,7 +30,7 @@ function readRow(): StoredConnection | null {
 
   const row: StoredConnection = {};
   const { apiKey, serviceTier, availableModels } = value;
-  if (isRecord(apiKey) && typeof apiKey.ciphertext === "string" && typeof apiKey.iv === "string") {
+  if (isSealedSecret(apiKey)) {
     row.apiKey = { ciphertext: apiKey.ciphertext, iv: apiKey.iv };
   }
   for (const field of ["projectId", "organizationId", "defaultModel", "lastValidatedAt"] as const) {
@@ -60,7 +73,7 @@ export function readOpenAIConnection(): OpenAIConnection | null {
 export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   const deps = getOpenAIDeps();
   const row = readRow() ?? {};
-  if (input.apiKey) row.apiKey = deps.encryptSecret(input.apiKey, KEY_AAD);
+  if (input.sealedApiKey !== undefined) row.apiKey = requireSealedKey(input.sealedApiKey);
   for (const field of ["projectId", "organizationId", "defaultModel"] as const) {
     if (input[field] !== undefined) row[field] = input[field];
   }

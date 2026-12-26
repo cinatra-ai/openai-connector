@@ -13,8 +13,8 @@
 
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { getOpenAIDeps } from "./deps";
-import { clearOpenAIConnection, readOpenAIConnection, updateOpenAIConnection } from "./connection-store";
+import { getOpenAIDeps, type SealedSecret } from "./deps";
+import { clearOpenAIConnection, readOpenAIConnection, sealOpenAIKey, updateOpenAIConnection } from "./connection-store";
 import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
@@ -151,9 +151,16 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     if (newModel && !availableModels.includes(newModel)) {
       redirect(`${errorRedirectTo}error=${encodeURIComponent(modelNotListedMessage(newModel))}`);
     }
-    // Before the new key reaches the connection service: from there on this save writes
-    // the whole connection it checked.
-    if (apiKey) await refuseWhenReplaced(keyAtStart);
+    let sealedApiKey: SealedSecret | undefined;
+    if (apiKey) {
+      await refuseWhenReplaced(keyAtStart);
+      try {
+        sealedApiKey = sealOpenAIKey(apiKey);
+      } catch {
+        const message = "The OpenAI API key could not be stored. Nothing was changed.";
+        redirect(`${errorRedirectTo}error=${encodeURIComponent(message)}`);
+      }
+    }
 
     // Only NOW persist a new key to Nango — verify-before-persist: the sync
     // imports WITHOUT the auto-pointer, readback-verifies, and commits the
@@ -267,7 +274,7 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
 
     updateOpenAIConnection({
       // Without a new key the store keeps the one it holds.
-      apiKey: apiKey || undefined,
+      sealedApiKey,
       projectId,
       organizationId,
       serviceTier: parsed.serviceTier || defaultServiceTier,

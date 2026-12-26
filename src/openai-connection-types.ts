@@ -1,5 +1,7 @@
 // The connector opens the sealed key only for callers reading the connection.
 
+import type { SealedSecret } from "./deps";
+
 export type OpenAIServiceTier = "default" | "flex" | "priority";
 
 export type OpenAIConnection = {
@@ -16,7 +18,7 @@ export type OpenAIConnection = {
 
 /** Input to `updateOpenAIConnection` (no derived `lastValidatedAt`). */
 export type OpenAIConnectionUpdate = {
-  apiKey?: string;
+  sealedApiKey?: SealedSecret;
   projectId?: string;
   organizationId?: string;
   defaultModel?: string;
