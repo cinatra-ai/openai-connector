@@ -1,7 +1,4 @@
-// The connector owns the connection row. The host provides storage and key sealing.
 // Separate server bundles share the registered services through a global symbol.
-
-export type SealedSecret = { ciphertext: string; iv: string };
 
 /**
  * Structural shape of the Nango connection-storage surface the openai connector
@@ -55,7 +52,7 @@ export interface OpenAINangoCapability {
     opts?: { multiple?: boolean },
   ): Promise<unknown>;
   deleteConnectionStrict(providerConfigKey: string, connectionId: string): Promise<void>;
-  removeConnectionRecord(connectorKey: "openai", connectionId: string): Promise<unknown>;
+  clearConnectionRecords(connectorKey: "openai"): Promise<unknown>;
   /** Provider-config-key bag — only this connector's slug is exposed. */
   providerConfigKeys: { openai: string };
   /** Connection-id bag — only this connector's slug is exposed. */
@@ -70,8 +67,6 @@ export interface OpenAIConnectorDeps {
   // connector_config (raw connectorId key)
   readConnectorConfigFromDatabase: <T>(connectorId: string, fallback: T) => T;
   writeConnectorConfigToDatabase: (connectorId: string, value: unknown) => void;
-  encryptSecret: (plaintext: string, aad?: string) => SealedSecret;
-  decryptSecret: (secret: SealedSecret, aad?: string) => string;
   // misc host singletons
   isAppDevelopmentMode: () => boolean;
   createNotification: (input: {
@@ -121,18 +116,4 @@ export function getOpenAIDeps(): OpenAIConnectorDeps {
 /** @internal test-only. */
 export function _resetOpenAIDepsForTests(): void {
   _holder[OPENAI_DEPS_KEY] = null;
-}
-
-export async function withBudget<T>(work: Promise<T>, budgetMs = 5_000): Promise<T> {
-  let budget: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      work,
-      new Promise<never>((_resolve, reject) => {
-        budget = setTimeout(() => reject(new Error()), budgetMs);
-      }),
-    ]);
-  } finally {
-    if (budget !== undefined) clearTimeout(budget);
-  }
 }

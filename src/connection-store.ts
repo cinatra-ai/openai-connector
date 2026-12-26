@@ -1,39 +1,18 @@
-import { getOpenAIDeps, type SealedSecret } from "./deps";
+import { getOpenAIDeps } from "./deps";
 import type { OpenAIConnection, OpenAIConnectionUpdate } from "./openai-connection-types";
 
 const ROW_ID = "openai";
-const KEY_AAD = "@cinatra-ai/openai-connector:apiKey";
-
-type StoredConnection = Omit<OpenAIConnection, "apiKey"> & { apiKey?: SealedSecret };
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isSealedSecret(value: unknown): value is SealedSecret {
-  return isRecord(value) && typeof value.ciphertext === "string" && typeof value.iv === "string";
-}
-
-function requireSealedKey(value: unknown): SealedSecret {
-  if (!isSealedSecret(value)) throw new TypeError("Expected a sealed OpenAI key.");
-  return value;
-}
-
-export function sealOpenAIKey(apiKey: string): SealedSecret {
-  return requireSealedKey(getOpenAIDeps().encryptSecret(apiKey, KEY_AAD));
-}
-
-// Keep the sealed key and unset preferences intact across unrelated writes.
-function readRow(): StoredConnection | null {
+function readRow(): OpenAIConnection | null {
   const value = getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(ROW_ID, null);
   if (!isRecord(value)) return null;
 
-  const row: StoredConnection = {};
-  const { apiKey, serviceTier, availableModels } = value;
-  if (isSealedSecret(apiKey)) {
-    row.apiKey = { ciphertext: apiKey.ciphertext, iv: apiKey.iv };
-  }
-  for (const field of ["copyId", "projectId", "organizationId", "defaultModel", "lastValidatedAt"] as const) {
+  const row: OpenAIConnection = {};
+  const { serviceTier, availableModels } = value;
+  for (const field of ["projectId", "organizationId", "defaultModel", "lastValidatedAt"] as const) {
     if (typeof value[field] === "string") row[field] = value[field];
   }
   if (serviceTier === "default" || serviceTier === "flex" || serviceTier === "priority") {
@@ -48,36 +27,21 @@ function readRow(): StoredConnection | null {
 }
 
 export function readOpenAIConnection(): OpenAIConnection | null {
-  const row = readRow();
-  if (!row) return null;
-  const { apiKey, ...settings } = row;
-  const deps = getOpenAIDeps();
-  const development = deps.isAppDevelopmentMode();
-  const connection: OpenAIConnection = {
+  const settings = readRow();
+  if (!settings) return null;
+  const development = getOpenAIDeps().isAppDevelopmentMode();
+  return {
     ...settings,
     serviceTier: settings.serviceTier ?? (development ? "flex" : "default"),
     loggingEnabled: settings.loggingEnabled ?? false,
     promptCachingEnabled: settings.promptCachingEnabled ?? development,
     availableModels: settings.availableModels ?? [],
   };
-  if (apiKey) {
-    try {
-      connection.apiKey = deps.decryptSecret(apiKey, KEY_AAD);
-    } catch {
-      // The instance key may be unavailable. Settings are still usable.
-    }
-  }
-  return connection;
 }
 
 export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   const deps = getOpenAIDeps();
   const row = readRow() ?? {};
-  if (input.sealedApiKey !== undefined) {
-    row.apiKey = requireSealedKey(input.sealedApiKey);
-    if (input.copyId) row.copyId = input.copyId;
-    else delete row.copyId;
-  }
   for (const field of ["projectId", "organizationId", "defaultModel"] as const) {
     if (input[field] !== undefined) row[field] = input[field];
   }
@@ -91,8 +55,6 @@ export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
 
 export function clearOpenAIConnection(): void {
   const row = readRow() ?? {};
-  delete row.apiKey;
-  delete row.copyId;
   delete row.projectId;
   delete row.organizationId;
   delete row.lastValidatedAt;

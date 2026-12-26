@@ -43,10 +43,6 @@ import { readOpenAIConnection } from "./connection-store";
 import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import type { OpenAIManageGuard } from "./actions-core";
-import {
-  OPENAI_PARTIAL_SAVE_BANNER,
-  OPENAI_PARTIAL_SAVE_NOTICE_CODE,
-} from "./partial-save-outcome";
 
 /** The write actions this connector reuses from `actions-core` (FormData +
  *  redirect). Kept structural so this module never re-implements their
@@ -56,14 +52,8 @@ export type OpenAIConnectionActions = {
   clearConnection(): Promise<void>;
 };
 
-/** A banner-shaped result the schema-config `banner` field renders.
- *  `savedWithoutConnectionService` is the DEGRADED save (cinatra#2094 F9): the
- *  credential is stored and usable, but the connection-service copy could not be
- *  completed or confirmed — a distinct outcome so it can never read as a clean
- *  success. Every name here must exist as a declared banner variant in
- *  `package.json#cinatra.configSchema`. */
 export type BannerResult = {
-  banner: "saved" | "cleared" | "error" | typeof OPENAI_PARTIAL_SAVE_BANNER;
+  banner: "saved" | "cleared" | "error";
   error?: string;
   message?: string;
 };
@@ -81,13 +71,6 @@ function nextRedirectLocation(error: unknown): string | null {
   // segment defensively (fall back to the whole digest if the shape changes).
   const parts = digest.split(";");
   return parts[2] ?? digest;
-}
-
-/** Does this redirect target carry the DEGRADED-save notice code (cinatra#2094
- *  F9)? A successful-but-partial save redirects to the success target plus
- *  `?notice=<code>`, so it must NOT be classified as a clean success. */
-function carriesPartialSaveNotice(location: string): boolean {
-  return new RegExp(`[?&]notice=${OPENAI_PARTIAL_SAVE_NOTICE_CODE}(?:&|$)`).test(location);
 }
 
 /** Decode the `error` query param an `actions-core` error-redirect carries
@@ -181,15 +164,6 @@ type OpenAIConnectionSnapshot = {
 
 const WRITE_FAILED = "Unable to save the OpenAI settings.";
 
-/** The saved connection, its key read past the cache of the connection service, which can
- *  hold one that was replaced. A failure to read it is told in our own words: the text of
- *  that service can quote the key. */
-async function savedConnection() {
-  return getConfiguredOpenAIConnection(undefined, { forceRefresh: true }).catch(() => {
-    throw new Error("The saved OpenAI key could not be read.");
-  });
-}
-
 /** Run a reused redirect-based write body and translate its terminal
  *  `redirect()` into a banner result. A success redirect → `{banner:"saved"}`
  *  (or `"cleared"`); an error redirect (destination carries `?error=`) →
@@ -215,11 +189,6 @@ async function runWrite(
         // The reused body puts only sentences of its own there. The page shows this one.
         const message = errMsg || WRITE_FAILED;
         return { banner: "error", error: message, message };
-      }
-      // A SUCCESS target carrying the degraded-save notice is a partial save, not
-      // a clean one (cinatra#2094 F9).
-      if (carriesPartialSaveNotice(location)) {
-        return { banner: OPENAI_PARTIAL_SAVE_BANNER };
       }
       // No `error` param → the success redirect target.
       return { banner: successBanner };
@@ -249,7 +218,7 @@ export function registerOpenAIUiActions(
     id: "listModels",
     handler: async (): Promise<{ options: Array<{ value: string; label: string }> }> => {
       await requireManage();
-      const connection = await savedConnection();
+      const connection = await getConfiguredOpenAIConnection(undefined, { forceRefresh: true });
       if (!connection) throw new ModelListError("OpenAI is not connected.");
       // This read also says which model is the latest.
       const models = filterSelectableOpenAIModels(await listAvailableOpenAIModels(connection));
@@ -282,7 +251,7 @@ export function registerOpenAIUiActions(
     id: "connectionStatus",
     handler: async (): Promise<{ connected: true; ready: true }> => {
       await requireManage();
-      const connection = await savedConnection();
+      const connection = await getConfiguredOpenAIConnection(undefined, { forceRefresh: true });
       if (!isOpenAIConnectionReady(connection ?? undefined)) {
         throw new Error("OpenAI is not connected. Save a validated API key first.");
       }

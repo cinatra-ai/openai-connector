@@ -28,11 +28,14 @@ function activate(row: StoredRow) {
       }),
     },
     "@cinatra-ai/host:connector-config": {
-      read: () => ({ ...row, apiKey: { ciphertext: "sealed", iv: "iv" } }),
+      read: () => ({ projectId: row.projectId, organizationId: row.organizationId }),
     },
-    "@cinatra-ai/host:secrets-codec": { decryptSecret: () => row.apiKey },
     "@cinatra-ai/host:runtime-mode": { isDevelopment: () => false },
-    "nango-system": { isNangoConfigured: () => false },
+    "nango-system": {
+      isNangoConfigured: () => true,
+      getPrimarySavedNangoConnection: () => ({ providerConfigKey: "p", connectionId: "workspace" }),
+      getNangoCredentials: async () => ({ apiKey: row.apiKey }),
+    },
   };
   register({
     capabilities: {
