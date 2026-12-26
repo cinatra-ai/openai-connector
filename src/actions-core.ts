@@ -108,14 +108,16 @@ export function makeOpenAIConnectionActions(requireManage: OpenAIManageGuard) {
     // Another person can change the connection while this save works with the one it
     // read. The key, the project and the organization count together, because the list
     // of models is theirs. A connection that already is what this save writes is fine.
+    // Without a readable key, the time of the last save tells whether another one came in between.
     const scopeOf = (...scope: Array<string | undefined>) => JSON.stringify(scope.map((part) => part || ""));
+    const savedScope = (key: string | undefined, row: typeof existing) =>
+      scopeOf(key, row?.projectId, row?.organizationId, key ? undefined : row?.lastValidatedAt);
     const refuseWhenReplaced = async (keyAtStart: string | undefined) => {
       const key = await savedKey();
-      const row = readOpenAIConnection();
-      const current = scopeOf(key, row?.projectId, row?.organizationId);
+      const current = savedScope(key, readOpenAIConnection());
       if (
-        current !== scopeOf(keyAtStart, existing?.projectId, existing?.organizationId) &&
-        current !== scopeOf(apiKey || keyAtStart, projectId, organizationId)
+        current !== savedScope(keyAtStart, existing) &&
+        current !== scopeOf(apiKey || keyAtStart, projectId, organizationId, undefined)
       ) {
         redirect(`${errorRedirectTo}error=${encodeURIComponent(CONNECTION_REPLACED_MESSAGE)}`);
       }

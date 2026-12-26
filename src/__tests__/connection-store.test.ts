@@ -211,6 +211,21 @@ it("can replace a former key that cannot be read at either comparison", async ()
   expect(await requestAuthorization()).toBe(`Bearer ${newKey}`);
 });
 
+it("refuses when another save came between two failed reads of the former key", async () => {
+  const { save, nango, requestAuthorization } = rotation();
+  const failure = new Error("Cannot read old-key");
+  nango.getNangoCredentials.mockImplementationOnce(async () => {
+    expect(await save("other-key", "old-project")).toEqual({ banner: "saved" });
+    nango.getNangoCredentials.mockRejectedValueOnce(failure);
+    throw failure;
+  });
+  expect(await save(newKey, "old-project")).toMatchObject({
+    banner: "error", error: expect.stringMatching(/changed meanwhile/),
+  });
+  expect(nango.importNangoConnection).toHaveBeenCalledTimes(1);
+  expect(await requestAuthorization()).toBe("Bearer other-key");
+});
+
 it.each([
   ["unconfigured", "Configure the connection service first so OpenAI API requests can authenticate.", null],
   ["import", "The connection service did not accept the credential copy.", "Bearer old-key"],
