@@ -8,6 +8,7 @@ import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 // check + redaction still apply unchanged.
 import { listAvailableOpenAIModels, writeOpenAILogFile } from "../index";
 import { guardExits, withoutKey } from "../without-key";
+import { streamStop } from "./stream-stop";
 import { getOpenAIDeps } from "../deps";
 import type {
   LlmProviderAdapter,
@@ -839,6 +840,15 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
       const toolDefs = input.tools ? translateTools(input.tools, resolvedModel) : undefined;
       const mcpServerLabels = (input.tools ?? []).filter(isMcpTool).map((tool) => tool.serverLabel);
 
+      const reportMcpCall = (item: unknown) => {
+        const mc = item as { type?: string; id?: string; name?: string; server_label?: string; arguments?: string; output?: string; status?: string };
+        if (mc.type !== "mcp_call" || !mc.id || !mc.name) return;
+        let args: Record<string, unknown> = {};
+        try { args = mc.arguments ? JSON.parse(mc.arguments) : {}; } catch { /* keep empty */ }
+        input.onToolCall({ id: mc.id, name: mc.name, arguments: args, serverLabel: mc.server_label });
+        input.onToolResult({ id: mc.id, name: mc.name, result: mc.output ?? "", serverLabel: mc.server_label });
+      };
+
       for (let step = 0; step < maxSteps; step++) {
         input.onStepStart(step + 1);
 
@@ -895,6 +905,8 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             ...attemptBody,
             model: resolvedModel,
           } as Parameters<typeof client.responses.stream>[0]);
+          const stop = streamStop(input.signal, stream);
+          const finishedMcpCalls: unknown[] = [];
 
           let currentFunctionCallIndex = -1;
           // Track the parent output_item type so `response.output_text.delta`
@@ -937,9 +949,10 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                 }
 
                 case "response.output_item.added": {
-                  const addedItem = (event as { item?: { type?: string; phase?: unknown; call_id?: string; name?: string; action?: { commands?: string[]; timeout_ms?: number | null; max_output_length?: number | null } } }).item;
+                  const addedItem = (event as { item?: { type?: string; id?: string; phase?: unknown; call_id?: string; name?: string; action?: { commands?: string[]; timeout_ms?: number | null; max_output_length?: number | null } } }).item;
                   currentOutputItemType = addedItem?.type ?? "message";
                   currentOutputItemPhase = addedItem?.phase ?? null;
+                  if (addedItem?.type === "mcp_call" && addedItem.id) stop.callBegins(addedItem.id);
                   if (addedItem?.type === "function_call" && addedItem.call_id) {
                     currentFunctionCallIndex = pendingFunctionCalls.length;
                     pendingFunctionCalls.push({
@@ -966,6 +979,11 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   // message items) is still treated as visible message text.
                   currentOutputItemType = "message";
                   currentOutputItemPhase = null;
+                  const doneItem = (event as { item?: { type?: string; id?: string } }).item;
+                  if (doneItem?.type === "mcp_call" && doneItem.id) {
+                    finishedMcpCalls.push(doneItem);
+                    stop.callEnds(doneItem.id);
+                  }
                   break;
                 }
 
@@ -1000,6 +1018,8 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             streamIterationError =
               error instanceof Error ? withoutKey(error, apiKey) : new Error("OpenAI stream failed");
             console.error(`[openai.ts] Stream iteration error at step ${step + 1}:`, streamIterationError.message, streamIterationError);
+          } finally {
+            stop.release();
           }
 
           // Always attempt finalResponse() — even after a stream iteration error.
@@ -1028,6 +1048,14 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           }
 
           if (!stepError) break attempt; // success — fall through to output handling
+
+          if (stop.ended()) {
+            // There is no final response to read the calls from.
+            finishedMcpCalls.forEach(reportMcpCall);
+            input.onError(stepError);
+            recovered = true;
+            break attempt;
+          }
 
           // The attempt failed. Classify it as a hosted-MCP 424 against the
           // tools we actually sent. `none` (any non-424, or already retried) →
@@ -1105,13 +1133,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
         {
           const outputItems = (finalResponse as { output?: unknown[] }).output ?? [];
           for (const item of outputItems) {
-            const mc = item as { type?: string; id?: string; name?: string; server_label?: string; arguments?: string; output?: string; status?: string };
-            if (mc.type === "mcp_call" && mc.id && mc.name) {
-              let args: Record<string, unknown> = {};
-              try { args = mc.arguments ? JSON.parse(mc.arguments) : {}; } catch { /* keep empty */ }
-              input.onToolCall({ id: mc.id, name: mc.name, arguments: args, serverLabel: mc.server_label });
-              input.onToolResult({ id: mc.id, name: mc.name, result: mc.output ?? "", serverLabel: mc.server_label });
-            }
+            reportMcpCall(item);
           }
         }
 
