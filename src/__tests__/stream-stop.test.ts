@@ -75,9 +75,16 @@ const TEXT = (text: string) => [
   { type: "response.content_part.added", output_index: at("m"), content_index: 0, item_id: "m", part: { type: "output_text", text: "", annotations: [] } },
   { type: "response.output_text.delta", output_index: at("m"), content_index: 0, item_id: "m", delta: text },
 ];
-const BEGIN = (id: string, name: string) => [
+/** The model writes the call's arguments. */
+const WRITE = (id: string, name: string) => [
   { type: "response.output_item.added", output_index: at(id), item: mcp(id, name) },
   { type: "response.mcp_call.in_progress", output_index: at(id), item_id: id },
+  { type: "response.mcp_call_arguments.delta", output_index: at(id), item_id: id, delta: "{" },
+];
+/** The arguments are complete, and OpenAI runs the call. */
+const BEGIN = (id: string, name: string) => [
+  ...WRITE(id, name),
+  { type: "response.mcp_call_arguments.done", output_index: at(id), item_id: id, arguments: "{}" },
 ];
 const FINISH = (id: string, name: string, output: string) => [
   { type: "response.mcp_call.completed", output_index: at(id), item_id: id },
@@ -201,6 +208,33 @@ it.each(["text", "a call of the caller's tool"])("a response that is complete be
   expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
   expect(runHostTool).not.toHaveBeenCalled();
   expect(onError).toHaveBeenCalledTimes(1);
+  expect(requests).toBe(1);
+});
+
+it("a call whose arguments are still being written does not start any more", async () => {
+  const { caller, seen, onError, finished } = await answer();
+  await vi.waitFor(() => expect(requests).toBe(1));
+  push(...START, ...WRITE("a", "send_mail"));
+  await arrive();
+  caller.abort();
+  await finished;
+  expect(closed).toBe(true);
+  expect(seen).toEqual(["step"]);
+  expect(onError).toHaveBeenCalledTimes(1);
+});
+
+it("a running call is finished, and one whose arguments are still being written does not start any more", async () => {
+  const { caller, seen, finished } = await answer();
+  await vi.waitFor(() => expect(requests).toBe(1));
+  push(...START, ...BEGIN("a", "change_schedule"), ...WRITE("b", "send_mail"));
+  await arrive();
+  caller.abort();
+  await arrive();
+  expect(closed).toBe(false);
+  push(...FINISH("a", "change_schedule", "changed"));
+  await finished;
+  expect(closed).toBe(true);
+  expect(seen).toEqual(["step", "call change_schedule", "result changed"]);
   expect(requests).toBe(1);
 });
 

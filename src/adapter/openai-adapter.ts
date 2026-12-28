@@ -905,7 +905,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             ...attemptBody,
             model: resolvedModel,
           } as Parameters<typeof client.responses.stream>[0]);
-          // A call belongs to one response, so none is open when the next step begins.
+          // The calls that OpenAI runs. A call belongs to one response, so none is open when the next step begins.
           const openMcpCalls = new Set<string>();
           const stop = streamStop(input.signal, stream, openMcpCalls);
           const finishedMcpCalls: unknown[] = [];
@@ -955,7 +955,6 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   const addedItem = (event as { item?: { type?: string; id?: string; phase?: unknown; call_id?: string; name?: string; action?: { commands?: string[]; timeout_ms?: number | null; max_output_length?: number | null } } }).item;
                   currentOutputItemType = addedItem?.type ?? "message";
                   currentOutputItemPhase = addedItem?.phase ?? null;
-                  if (addedItem?.type === "mcp_call" && addedItem.id) openMcpCalls.add(addedItem.id);
                   if (addedItem?.type === "function_call" && addedItem.call_id) {
                     currentFunctionCallIndex = pendingFunctionCalls.length;
                     pendingFunctionCalls.push({
@@ -991,6 +990,11 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   break;
                 }
 
+                case "response.mcp_call_arguments.done": {
+                  openMcpCalls.add(event.item_id);
+                  break;
+                }
+
                 case "response.function_call_arguments.delta": {
                   const delta = (event as { delta?: string }).delta ?? "";
                   if (currentFunctionCallIndex >= 0 && pendingFunctionCalls[currentFunctionCallIndex]) {
@@ -1021,7 +1025,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             // The server's log is an exit of its own.
             streamIterationError =
               error instanceof Error ? withoutKey(error, apiKey) : new Error("OpenAI stream failed");
-            console.error(`[openai.ts] Stream iteration error at step ${step + 1}:`, streamIterationError.message, streamIterationError);
+            if (!input.signal?.aborted) console.error(`[openai.ts] Stream iteration error at step ${step + 1}:`, streamIterationError.message, streamIterationError);
           } finally {
             stop.release();
           }
@@ -1045,7 +1049,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           } catch (finalErr) {
             withoutKey(finalErr, apiKey);
             const msg = finalErr instanceof Error ? finalErr.message : "finalResponse() failed";
-            console.error(`[openai.ts] finalResponse() failed at step ${step + 1}:`, msg);
+            if (!input.signal?.aborted) console.error(`[openai.ts] finalResponse() failed at step ${step + 1}:`, msg);
             const status = (finalErr as { status?: unknown } | null)?.status;
             stepError = streamIterationError ?? Object.assign(new Error(msg), status === undefined ? {} : { status });
             classifyError = streamIterationError ?? finalErr;
