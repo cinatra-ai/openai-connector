@@ -905,7 +905,9 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             ...attemptBody,
             model: resolvedModel,
           } as Parameters<typeof client.responses.stream>[0]);
-          const stop = streamStop(input.signal, stream);
+          // A call belongs to one response, so none is open when the next step begins.
+          const openMcpCalls = new Set<string>();
+          const stop = streamStop(input.signal, stream, openMcpCalls);
           const finishedMcpCalls: unknown[] = [];
 
           let currentFunctionCallIndex = -1;
@@ -952,7 +954,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   const addedItem = (event as { item?: { type?: string; id?: string; phase?: unknown; call_id?: string; name?: string; action?: { commands?: string[]; timeout_ms?: number | null; max_output_length?: number | null } } }).item;
                   currentOutputItemType = addedItem?.type ?? "message";
                   currentOutputItemPhase = addedItem?.phase ?? null;
-                  if (addedItem?.type === "mcp_call" && addedItem.id) stop.callBegins(addedItem.id);
+                  if (addedItem?.type === "mcp_call" && addedItem.id) openMcpCalls.add(addedItem.id);
                   if (addedItem?.type === "function_call" && addedItem.call_id) {
                     currentFunctionCallIndex = pendingFunctionCalls.length;
                     pendingFunctionCalls.push({
@@ -982,7 +984,8 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   const doneItem = (event as { item?: { type?: string; id?: string } }).item;
                   if (doneItem?.type === "mcp_call" && doneItem.id) {
                     finishedMcpCalls.push(doneItem);
-                    stop.callEnds(doneItem.id);
+                    openMcpCalls.delete(doneItem.id);
+                    stop.callEnded();
                   }
                   break;
                 }
