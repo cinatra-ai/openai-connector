@@ -13,19 +13,14 @@ export function streamStop(
   openCalls: { readonly size: number },
 ) {
   let released = false;
-  let ended = false;
   const end = () => {
-    if (released || ended || !signal?.aborted || openCalls.size > 0) return;
-    ended = true;
-    stream.abort();
+    if (!released && signal?.aborted && openCalls.size === 0) stream.abort();
   };
   signal?.addEventListener("abort", end);
   end();
   return {
     /** An open call got its result. */
     callEnded: () => void setTimeout(end, 0),
-    /** True when the stream was ended: events that already arrived are not read. */
-    ended: () => ended,
     release: () => {
       released = true;
       signal?.removeEventListener("abort", end);

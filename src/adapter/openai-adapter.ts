@@ -943,7 +943,8 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   // also fire `output_text.delta` for their inner text, and
                   // gpt-5.5 commentary is a `message` item whose `phase`
                   // is not "final_answer" — dropping both here is the leak fix.
-                  if (currentOutputItemType === "message" && isUserVisibleMessagePhase(currentOutputItemPhase)) {
+                  // After a stop the stream is read for the results of the calls only.
+                  if (!input.signal?.aborted && currentOutputItemType === "message" && isUserVisibleMessagePhase(currentOutputItemPhase)) {
                     stepTextEmitted = true;
                     input.onTextDelta((event as { delta?: string }).delta ?? "");
                   }
@@ -1052,8 +1053,9 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
 
           if (!stepError) break attempt; // success — fall through to output handling
 
-          if (stop.ended()) {
-            // There is no final response to read the calls from.
+          if (input.signal?.aborted) {
+            // There is no final response to read the finished calls from, whether the stop ended
+            // the stream or the connection broke while another call was still open.
             finishedMcpCalls.forEach(reportMcpCall);
             input.onError(stepError);
             recovered = true;
@@ -1115,7 +1117,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
         // gpt-5.5 commentary messages (type="message", phase="commentary")
         // are dropped here to prevent internal reasoning text leaking into
         // the chat reply.
-        if (!stepTextEmitted) {
+        if (!stepTextEmitted && !input.signal?.aborted) {
           const outputItems = (finalResponse as { output?: unknown[] }).output ?? [];
           for (const item of outputItems) {
             const typedItem = item as { type?: string; phase?: unknown; content?: Array<{ type?: string; text?: string }> };
@@ -1131,8 +1133,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
         }
 
         // Emit tool call/result events for native MCP calls handled server-side by OpenAI.
-        // These never fire response.output_item.added events during streaming, so we
-        // extract them from finalResponse().output after each step.
+        // The final response holds each of them whole, so they are reported from it once.
         {
           const outputItems = (finalResponse as { output?: unknown[] }).output ?? [];
           for (const item of outputItems) {
@@ -1141,7 +1142,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
         }
 
         // Extract URL citations from text content annotations (web_search results)
-        if (input.onCitations) {
+        if (input.onCitations && !input.signal?.aborted) {
           const outputItemsForCitations = (finalResponse as { output?: unknown[] }).output ?? [];
           const citations: Array<{ index: number; title: string; url: string }> = [];
           let citationIndex = 1;
@@ -1176,6 +1177,15 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           const usage = extractOpenAIUsage(finalResponse);
           if (usage) input.onUsageData?.(usage);
           input.onError(new Error(`OpenAI ended the answer before it was complete (${incompleteReason}).`));
+          break;
+        }
+
+        // The response was complete before the stop could end it. Its text was held back and
+        // no tool of the caller runs any more, so the caller hears that it was stopped.
+        if (input.signal?.aborted) {
+          const usage = extractOpenAIUsage(finalResponse);
+          if (usage) input.onUsageData?.(usage);
+          input.onError(new Error("The answer was stopped before it was complete."));
           break;
         }
 
