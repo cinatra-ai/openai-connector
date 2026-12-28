@@ -58,6 +58,19 @@ describe("the tool web_fetch", () => {
     expect(responsesCreate).not.toHaveBeenCalled();
   });
 
+  it("refuses a tool of an unknown kind before any request, beside a function too", async () => {
+    const future = { type: "future_tool" } as unknown as LlmTool;
+    for (const tools of [[future], [LOOKUP, future]]) {
+      await expect(call(tools)).rejects.toThrow('OpenAI cannot use a tool of the kind "future_tool".');
+    }
+    expect(responsesCreate).not.toHaveBeenCalled();
+  });
+
+  it("sends a function that names its kind", async () => {
+    await call([{ ...LOOKUP, type: "function" } as LlmTool]);
+    expect(sentTools()).toMatchObject([{ type: "function", name: "lookup" }]);
+  });
+
   it("changes nothing for a call that offers web_search alone", async () => {
     await call([WEB_SEARCH], "gpt-4o");
     expect(sentTools()).toEqual([{ type: "web_search" }]);

@@ -251,12 +251,7 @@ function nativeShellSkillListing(
 
 
 function isFunctionTool(tool: LlmTool): tool is LlmFunctionTool {
-  return (
-    !isShellTool(tool) &&
-    !isMcpTool(tool) &&
-    !isContainerSkillsTool(tool) &&
-    !isSandboxExecutionTool(tool)
-  );
+  return !("type" in tool) || tool.type === "function" || tool.type === undefined;
 }
 
 /**
@@ -382,6 +377,10 @@ function translateTools(tools: LlmTool[], resolvedModel: string) {
         parameters: t.parameters,
         strict: false,
       });
+    } else {
+      // A kind this connector does not know is refused before any request: sent as a
+      // function it would have no name, and left out the model would miss it unsaid.
+      throw new Error(`OpenAI cannot use a tool of the kind "${(t as { type: string }).type}".`);
     }
   }
 
