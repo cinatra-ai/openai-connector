@@ -213,10 +213,28 @@ describe("a key from the environment (cinatra#5114)", () => {
     expect(await isReady(surface)).toBe(false);
   });
 
-  it("sends no request when it is kept out", async () => {
-    const { surface } = activate({ serviceKey: "service-key" });
+  it("is checked by the next boot when the first one could not reach OpenAI", async () => {
+    const { surface } = activate();
+    expect(await surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("stored");
+    expect(await isReady(surface)).toBe(false);
+    request.mockImplementation(lists("model-a"));
+    expect(await surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("kept");
+    expect(await isReady(surface)).toBe(true);
+    expect(readOpenAIConnection()).toMatchObject({ apiKey: "env-key", availableModels: ["model-a"] });
+    expect(request).toHaveBeenCalledTimes(2);
+
+    // Now it is checked, so a further boot asks nothing.
+    expect(await surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("kept");
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends no request for a stored key that the calls do not use", async () => {
+    const { surface, rows, keys, write } = activate({ serviceKey: "service-key" });
+    keys.set("9", "former-key");
+    rows.set("openai", { apiKey: { ciphertext: "9", iv: "iv" } });
     expect(await surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("kept");
     expect(request).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
   });
 
   it("says stored when the host asks to replace and no key is there", async () => {
