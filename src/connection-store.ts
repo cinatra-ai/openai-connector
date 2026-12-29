@@ -47,9 +47,11 @@ function readRow(): StoredConnection | null {
   return row;
 }
 
-/** Whether a key is stored, also one that cannot be read. */
+/** Whether a key is stored, also one that cannot be read. It asks the row itself, because
+ *  readRow leaves out a record that is not complete. */
 export function hasStoredOpenAIKey(): boolean {
-  return readRow()?.apiKey !== undefined;
+  const row = getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(ROW_ID, null);
+  return isRecord(row) && row.apiKey !== undefined && row.apiKey !== null && row.apiKey !== "";
 }
 
 export function readOpenAIConnection(): OpenAIConnection | null {

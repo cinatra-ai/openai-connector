@@ -172,6 +172,37 @@ describe("a key from the environment (cinatra#5114)", () => {
     expect(await callOf(host)).toMatchObject({ key: "Bearer service-key" });
   });
 
+  // A record that lost a part cannot be read, but it is what a person saved.
+  const incomplete: Array<[string, unknown]> = [
+    ["without its iv", { ciphertext: "9" }],
+    ["with an iv that is no text", { ciphertext: "9", iv: 1 }],
+    ["without its text", { iv: "iv" }],
+    ["that is a plain text", "made-up"],
+  ];
+  it.each(incomplete)("never takes the place of a stored key record %s", async (_what, apiKey) => {
+    const host = activate();
+    const row = { ...checked, apiKey };
+    host.rows.set("openai", row);
+    expect(await host.surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("kept");
+    expect(host.write).not.toHaveBeenCalled();
+    expect(host.rows.get("openai")).toBe(row);
+  });
+
+  it.each(incomplete)("replaces a stored key record %s when the host asks for it", async (_what, apiKey) => {
+    const host = activate();
+    host.rows.set("openai", { ...checked, apiKey });
+    expect(await host.surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).toBe("replaced");
+    expect(host.write).toHaveBeenCalledTimes(1);
+    expect(await callOf(host)).toMatchObject({ key: "Bearer env-key", project: "saved" });
+  });
+
+  it.each([[undefined], [null], [""]])("is stored when the key of the row is %j", async (apiKey) => {
+    const host = activate();
+    host.rows.set("openai", { ...checked, apiKey });
+    expect(await host.surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("stored");
+    expect(await callOf(host)).toMatchObject({ key: "Bearer env-key" });
+  });
+
   it("leaves the stored key in use when the new one cannot be written", async () => {
     const host = withSavedKey();
     host.write.mockImplementationOnce(() => { throw new Error("made-up failure"); });
