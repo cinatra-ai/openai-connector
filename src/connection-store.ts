@@ -47,6 +47,11 @@ function readRow(): StoredConnection | null {
   return row;
 }
 
+/** Whether a key is stored, also one that cannot be read. */
+export function hasStoredOpenAIKey(): boolean {
+  return readRow()?.apiKey !== undefined;
+}
+
 export function readOpenAIConnection(): OpenAIConnection | null {
   const row = readRow();
   if (!row) return null;

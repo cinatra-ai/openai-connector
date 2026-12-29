@@ -14,7 +14,13 @@
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getOpenAIDeps, type SealedSecret } from "./deps";
-import { clearOpenAIConnection, readOpenAIConnection, sealOpenAIKey, updateOpenAIConnection } from "./connection-store";
+import {
+  clearOpenAIConnection,
+  hasStoredOpenAIKey,
+  readOpenAIConnection,
+  sealOpenAIKey,
+  updateOpenAIConnection,
+} from "./connection-store";
 import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
@@ -77,6 +83,43 @@ function changeConnection<T>(change: () => Promise<T>, errorRedirectTo?: string)
   // A timed out caller leaves, but the next change still waits for the running one.
   shared[changeChain] = Promise.allSettled([previous, result]).then(() => {});
   return result;
+}
+
+/**
+ * Stores a key that the environment supplies, if none is stored yet, or in place of
+ * the stored one with `replace`. The host calls it at boot: nobody is signed in, and
+ * no request goes out to check the key.
+ */
+export function storeEnvironmentKey(input: {
+  apiKey: string;
+  projectId?: string;
+  organizationId?: string;
+  replace?: boolean;
+}): Promise<"stored" | "replaced" | "kept"> {
+  return changeConnection(async () => {
+    const { nango } = getOpenAIDeps();
+    // The calls use the key of the connection service before the one of the row.
+    const heldByService = nango.isConfigured() && nango.getPrimarySavedConnection("openai") !== null;
+    const stored = heldByService || hasStoredOpenAIKey();
+    if (stored && !input.replace) return "kept";
+
+    const apiKey = input.apiKey.trim();
+    if (!apiKey) throw new Error("The environment supplies no OpenAI key.");
+    let sealedApiKey: SealedSecret;
+    try {
+      sealedApiKey = sealOpenAIKey(apiKey);
+    } catch {
+      // Our own words only: another text can quote the key.
+      throw new Error("The OpenAI key of the environment could not be stored.");
+    }
+    updateOpenAIConnection({
+      sealedApiKey,
+      projectId: input.projectId || undefined,
+      organizationId: input.organizationId || undefined,
+    });
+    if (heldByService) await nango.clearConnectionRecords("openai");
+    return stored ? "replaced" : "stored";
+  });
 }
 
 const openAIConnectionSchema = z.object({
