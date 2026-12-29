@@ -90,6 +90,22 @@ export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   deps.writeConnectorConfigToDatabase(ROW_ID, row);
 }
 
+/** Store a key that nobody has checked. The row no longer counts as checked, and
+ *  the list of models goes, because it is the one of the former key. */
+export function storeUncheckedOpenAIKey(input: {
+  sealedApiKey: SealedSecret;
+  projectId?: string;
+  organizationId?: string;
+}): void {
+  const row = readRow() ?? {};
+  row.apiKey = requireSealedKey(input.sealedApiKey);
+  if (input.projectId) row.projectId = input.projectId;
+  if (input.organizationId) row.organizationId = input.organizationId;
+  delete row.lastValidatedAt;
+  row.availableModels = [];
+  getOpenAIDeps().writeConnectorConfigToDatabase(ROW_ID, row);
+}
+
 export function clearOpenAIConnection(): void {
   const row = readRow() ?? {};
   delete row.apiKey;

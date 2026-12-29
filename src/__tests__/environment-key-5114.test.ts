@@ -11,6 +11,7 @@ const pointer = { providerConfigKey: "cinatra-openai", connectionId: "workspace"
 
 /** A host with a row store, a seal and, on request, a connection service that holds a key. */
 function activate({ serviceKey }: { serviceKey?: string } = {}) {
+  const service = { configured: serviceKey !== undefined };
   const rows = new Map<string, unknown>();
   const keys = new Map<string, string>();
   let saved = serviceKey === undefined ? null : pointer;
@@ -36,13 +37,18 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
     "@cinatra-ai/host:extension-action-guard": { require: guard },
     "@cinatra-ai/host:notifications": { create: async () => {} },
     "nango-system": {
-      isNangoConfigured: () => serviceKey !== undefined,
+      isNangoConfigured: () => service.configured,
       getPrimarySavedNangoConnection: () => saved,
       getNangoCredentials: async () => ({ apiKey: serviceKey }),
       clearNangoConnectionRecords: clearRecords,
     },
   };
-  let surface!: { storeEnvironmentKey: Store; getConfiguredAPIKey(): Promise<string | null> };
+  let surface!: {
+    storeEnvironmentKey: Store;
+    getConfiguredAPIKey(): Promise<string | null>;
+    getConfiguredConnection(): Promise<unknown>;
+    isConnectionReady(connection?: unknown): boolean;
+  };
   register({
     capabilities: {
       resolveProviders: (id: string) => services[id] ? [{ impl: services[id] }] : [],
@@ -53,7 +59,7 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
     logger: { capture: async () => {} },
     ui: { registerAction() {} },
   } as never);
-  return { rows, keys, write, encryptSecret, guard, clearRecords, surface };
+  return { rows, keys, write, encryptSecret, guard, clearRecords, surface, service };
 }
 
 describe("a key from the environment (cinatra#5114)", () => {
@@ -114,6 +120,40 @@ describe("a key from the environment (cinatra#5114)", () => {
     const { surface } = activate({ serviceKey: "service-key" });
     expect(await surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).toBe("replaced");
     expect(await surface.getConfiguredAPIKey()).toBe("env-key");
+  });
+
+  it("never takes the place of a key of the connection service while the service is off", async () => {
+    const { surface, write, service } = activate({ serviceKey: "service-key" });
+    service.configured = false;
+    expect(await surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("kept");
+    expect(write).not.toHaveBeenCalled();
+    service.configured = true;
+    expect(await surface.getConfiguredAPIKey()).toBe("service-key");
+  });
+
+  it("replaces a key of the connection service while the service is off, so it does not come back", async () => {
+    const { surface, service } = activate({ serviceKey: "service-key" });
+    service.configured = false;
+    expect(await surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).toBe("replaced");
+    service.configured = true;
+    expect(await surface.getConfiguredAPIKey()).toBe("env-key");
+  });
+
+  it("does not count as checked, neither a first key nor one in the place of a checked key", async () => {
+    const { surface, rows, keys } = activate();
+    const ready = async () => surface.isConnectionReady(await surface.getConfiguredConnection());
+    await surface.storeEnvironmentKey({ apiKey: "first" });
+    expect(await ready()).toBe(false);
+
+    keys.set("9", "saved-key");
+    rows.set("openai", {
+      apiKey: { ciphertext: "9", iv: "iv" }, lastValidatedAt: "2026-01-02T03:04:05.000Z", availableModels: ["old-model"],
+    });
+    expect(await ready()).toBe(true);
+    await surface.storeEnvironmentKey({ apiKey: "env-key", replace: true });
+    expect(await ready()).toBe(false);
+    // The list of models is the one of the former key.
+    expect(readOpenAIConnection()?.availableModels).toEqual([]);
   });
 
   it("says stored when the host asks to replace and no key is there", async () => {

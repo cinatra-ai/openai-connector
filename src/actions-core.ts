@@ -19,6 +19,7 @@ import {
   hasStoredOpenAIKey,
   readOpenAIConnection,
   sealOpenAIKey,
+  storeUncheckedOpenAIKey,
   updateOpenAIConnection,
 } from "./connection-store";
 import { ModelListError } from "./latest-model";
@@ -98,8 +99,9 @@ export function storeEnvironmentKey(input: {
 }): Promise<"stored" | "replaced" | "kept"> {
   return changeConnection(async () => {
     const { nango } = getOpenAIDeps();
-    // The calls use the key of the connection service before the one of the row.
-    const heldByService = nango.isConfigured() && nango.getPrimarySavedConnection("openai") !== null;
+    // The calls use the key of the connection service before the one of the row. The
+    // saved pointer counts also while the service is off: it works again afterwards.
+    const heldByService = Boolean(nango.getPrimarySavedConnection("openai"));
     const stored = heldByService || hasStoredOpenAIKey();
     if (stored && !input.replace) return "kept";
 
@@ -112,11 +114,7 @@ export function storeEnvironmentKey(input: {
       // Our own words only: another text can quote the key.
       throw new Error("The OpenAI key of the environment could not be stored.");
     }
-    updateOpenAIConnection({
-      sealedApiKey,
-      projectId: input.projectId || undefined,
-      organizationId: input.organizationId || undefined,
-    });
+    storeUncheckedOpenAIKey({ sealedApiKey, projectId: input.projectId, organizationId: input.organizationId });
     if (heldByService) await nango.clearConnectionRecords("openai");
     return stored ? "replaced" : "stored";
   });
