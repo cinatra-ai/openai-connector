@@ -90,8 +90,9 @@ function changeConnection<T>(change: () => Promise<T>, errorRedirectTo?: string)
  * Stores a key that the environment supplies, if none is stored yet, or in place of
  * the stored one with `replace`. The host calls it at boot, when nobody is signed in.
  * A stored key that is not checked then gets the check of a save, also one that an
- * earlier boot stored. The boot waits for it as long as the list of models may take, and
- * an answer that does not come changes nothing: the next boot asks again.
+ * earlier boot stored. An answer that does not come changes nothing: the next boot that
+ * hands over a key asks again. Every wait has a limit: 30 seconds for a change that is
+ * running, 5 for each step with the connection service, and 5 for the list of models.
  */
 export async function storeEnvironmentKey(input: EnvironmentKey): Promise<"stored" | "replaced" | "kept"> {
   const outcome = await putEnvironmentKey(input);
@@ -107,7 +108,10 @@ async function checkStoredKey(): Promise<void> {
   });
   const row = readOpenAIConnection();
   const scope = scopeOf(row);
-  if (!scope.apiKey || row?.lastValidatedAt || getOpenAIDeps().nango.getPrimarySavedConnection("openai")) return;
+  if (!scope.apiKey || row?.lastValidatedAt) return;
+  // The connection service can hold another key, and the calls use that one while it is on.
+  const used = await withBudget(getConfiguredOpenAIConnection(), "the key that the calls use could not be read in time");
+  if (used?.apiKey !== scope.apiKey) return;
   const availableModels = await listAvailableOpenAIModels(scope);
   await changeConnection(async () => {
     // Another change can have stored another key meanwhile.
@@ -127,8 +131,8 @@ function putEnvironmentKey(input: EnvironmentKey): Promise<"stored" | "replaced"
     const { nango } = getOpenAIDeps();
     // The calls use the key of the connection service before the one of the row. The
     // saved pointer counts also while the service is off: it works again afterwards.
-    const heldByService = Boolean(nango.getPrimarySavedConnection("openai"));
-    const stored = heldByService || hasStoredOpenAIKey();
+    const pointer = nango.getPrimarySavedConnection("openai");
+    const stored = Boolean(pointer) || hasStoredOpenAIKey();
     if (stored && !input.replace) return "kept";
 
     const apiKey = input.apiKey.trim();
@@ -140,8 +144,21 @@ function putEnvironmentKey(input: EnvironmentKey): Promise<"stored" | "replaced"
       // Our own words only: another text can quote the key.
       throw new Error("The OpenAI key of the environment could not be stored.");
     }
-    storeUncheckedOpenAIKey({ sealedApiKey, projectId: input.projectId, organizationId: input.organizationId });
-    if (heldByService) await nango.clearConnectionRecords("openai");
+    // The pointer goes first, as in a save: when it cannot be cleared, the row stays as it is.
+    if (pointer) {
+      await withBudget(nango.clearConnectionRecords("openai"), "timeout").catch(() => {
+        throw new Error("The key of the connection service could not be released, so the OpenAI key was not replaced.");
+      });
+    }
+    try {
+      storeUncheckedOpenAIKey({ sealedApiKey, projectId: input.projectId, organizationId: input.organizationId });
+    } catch (error) {
+      // The calls go on with the key they had, unless this write fails as well.
+      if (pointer) {
+        await withBudget(nango.saveConnectionRecord("openai", pointer, { multiple: false }), "timeout").catch(() => {});
+      }
+      throw error;
+    }
     return stored ? "replaced" : "stored";
   });
 }

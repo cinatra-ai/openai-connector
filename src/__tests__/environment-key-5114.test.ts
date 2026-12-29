@@ -14,7 +14,7 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
   const service = { configured: serviceKey !== undefined };
   const rows = new Map<string, unknown>();
   const keys = new Map<string, string>();
-  let saved = serviceKey === undefined ? null : pointer;
+  let saved: typeof pointer | null = serviceKey === undefined ? null : pointer;
   const write = vi.fn((id: string, value: unknown) => { rows.set(id, value); });
   const encryptSecret = vi.fn((key: string) => {
     const ciphertext = String(keys.size + 1);
@@ -23,6 +23,8 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
   });
   const guard = vi.fn(async () => { throw new Error("nobody is signed in"); });
   const clearRecords = vi.fn(async () => { saved = null; });
+  const saveRecord = vi.fn(async (_key: string, record: typeof pointer) => { saved = record; });
+  const readServiceKey = vi.fn(async () => ({ apiKey: serviceKey }));
   const services: Record<string, unknown> = {
     "@cinatra-ai/host:connector-config": { read: (id: string, fallback: unknown) => rows.get(id) ?? fallback, write },
     "@cinatra-ai/host:secrets-codec": {
@@ -39,8 +41,9 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
     "nango-system": {
       isNangoConfigured: () => service.configured,
       getPrimarySavedNangoConnection: () => saved,
-      getNangoCredentials: async () => ({ apiKey: serviceKey }),
+      getNangoCredentials: readServiceKey,
       clearNangoConnectionRecords: clearRecords,
+      saveNangoConnectionRecord: saveRecord,
     },
   };
   let surface!: {
@@ -61,7 +64,7 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
     logger: { capture: async () => {} },
     ui: { registerAction() {} },
   } as never);
-  return { rows, keys, write, encryptSecret, guard, clearRecords, surface, adapter, service };
+  return { rows, keys, write, encryptSecret, guard, clearRecords, saveRecord, readServiceKey, surface, adapter, service };
 }
 
 describe("a key from the environment (cinatra#5114)", () => {
@@ -180,6 +183,9 @@ describe("a key from the environment (cinatra#5114)", () => {
     expect(await isReady(surface)).toBe(true);
     request.mockImplementation(answer);
     expect(await surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).toBe("replaced");
+    // The check asked with the new key, and its answer is why the key counts as unchecked.
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][1].headers).toMatchObject({ Authorization: "Bearer env-key" });
     expect(await isReady(surface)).toBe(false);
     // The list of models was the one of the former key.
     expect(readOpenAIConnection()).toMatchObject({ apiKey: "env-key", availableModels: [] });
@@ -235,6 +241,105 @@ describe("a key from the environment (cinatra#5114)", () => {
     expect(await surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("kept");
     expect(request).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("checks the stored key that the calls use while the service is off", async () => {
+    const { surface, rows, keys, service, clearRecords } = activate({ serviceKey: "service-key" });
+    service.configured = false;
+    keys.set("9", "row-key");
+    rows.set("openai", { apiKey: { ciphertext: "9", iv: "iv" } });
+    expect(await surface.getConfiguredAPIKey()).toBe("row-key");
+    request.mockImplementation(lists("model-a"));
+    expect(await surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("kept");
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][1].headers).toMatchObject({ Authorization: "Bearer row-key" });
+    expect(await isReady(surface)).toBe(true);
+    expect(clearRecords).not.toHaveBeenCalled();
+  });
+
+  /** Runs `act` on a clock of its own; it must still wait after 4,999 ms and be over at 5,000. */
+  const endsAfterFiveSeconds = async (act: () => Promise<unknown>) => {
+    vi.useFakeTimers();
+    try {
+      const outcome = vi.fn();
+      const running = act().then(outcome, outcome);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(outcome).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await running;
+      return outcome.mock.calls[0][0];
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it.each(["fails", "gives no answer"])("leaves the stored key unchecked when the read of the key in use %s", async (how) => {
+    const { surface, rows, keys, readServiceKey, write } = activate({ serviceKey: "service-key" });
+    keys.set("9", "former-key");
+    rows.set("openai", { apiKey: { ciphertext: "9", iv: "iv" } });
+    const store = () => surface.storeEnvironmentKey({ apiKey: "env-key" });
+    if (how === "fails") {
+      readServiceKey.mockRejectedValueOnce(new Error("made-up failure"));
+      expect(await store()).toBe("kept");
+    } else {
+      readServiceKey.mockReturnValueOnce(new Promise(() => {}));
+      expect(await endsAfterFiveSeconds(store)).toBe("kept");
+    }
+    expect(readServiceKey).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  /** The service holds the key of the calls, and the row still has a former one that was checked. */
+  const heldByService = () => {
+    const host = activate({ serviceKey: "service-key" });
+    host.keys.set("9", "former-key");
+    host.rows.set("openai", checked);
+    return host;
+  };
+  const notReleased = "The key of the connection service could not be released, so the OpenAI key was not replaced.";
+
+  it("replaces nothing when the key of the connection service cannot be released", async () => {
+    const { surface, rows, write, clearRecords } = heldByService();
+    clearRecords.mockRejectedValueOnce(new Error("made-up failure"));
+    await expect(surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).rejects.toThrow(notReleased);
+    expect(write).not.toHaveBeenCalled();
+    expect(rows.get("openai")).toBe(checked);
+    expect(await surface.getConfiguredAPIKey()).toBe("service-key");
+  });
+
+  it("waits five seconds for that release, and the next change can go on", async () => {
+    const { surface, rows, write, clearRecords } = heldByService();
+    clearRecords.mockReturnValueOnce(new Promise(() => {}));
+    const replace = () => surface.storeEnvironmentKey({ apiKey: "env-key", replace: true });
+    expect(await endsAfterFiveSeconds(replace)).toEqual(new Error(notReleased));
+    expect(write).not.toHaveBeenCalled();
+    expect(rows.get("openai")).toBe(checked);
+    expect(await replace()).toBe("replaced");
+    expect(await surface.getConfiguredAPIKey()).toBe("env-key");
+  });
+
+  it("leaves the calls the key they had when the new one cannot be written", async () => {
+    const { surface, rows, write } = heldByService();
+    write.mockImplementationOnce(() => { throw new Error("made-up failure"); });
+    await expect(surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).rejects.toThrow("made-up failure");
+    expect(rows.get("openai")).toBe(checked);
+    expect(await surface.getConfiguredAPIKey()).toBe("service-key");
+  });
+
+  it.each(["fails", "gives no answer"])("reports why the key was not written, also when putting the pointer back %s", async (how) => {
+    const { surface, write, saveRecord } = heldByService();
+    write.mockImplementationOnce(() => { throw new Error("the first failure"); });
+    const replace = () => surface.storeEnvironmentKey({ apiKey: "env-key", replace: true });
+    if (how === "fails") {
+      saveRecord.mockRejectedValueOnce(new Error("the second failure"));
+      await expect(replace()).rejects.toThrow("the first failure");
+    } else {
+      saveRecord.mockReturnValueOnce(new Promise(() => {}));
+      expect(await endsAfterFiveSeconds(replace)).toEqual(new Error("the first failure"));
+    }
+    expect(saveRecord).toHaveBeenCalledTimes(1);
+    expect(await replace()).toBe("replaced");
   });
 
   it("says stored when the host asks to replace and no key is there", async () => {
