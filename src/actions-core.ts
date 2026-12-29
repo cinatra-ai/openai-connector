@@ -88,15 +88,39 @@ function changeConnection<T>(change: () => Promise<T>, errorRedirectTo?: string)
 
 /**
  * Stores a key that the environment supplies, if none is stored yet, or in place of
- * the stored one with `replace`. The host calls it at boot: nobody is signed in, and
- * no request goes out to check the key.
+ * the stored one with `replace`. The host calls it at boot, when nobody is signed in.
+ * A stored key then gets the check of a save. The boot waits for it as long as the list
+ * of models may take, and an answer that does not come changes nothing: the key stays
+ * stored and unchecked.
  */
-export function storeEnvironmentKey(input: {
+export async function storeEnvironmentKey(input: EnvironmentKey): Promise<"stored" | "replaced" | "kept"> {
+  const outcome = await putEnvironmentKey(input);
+  if (outcome !== "kept") await checkStoredKey().catch(() => {});
+  return outcome;
+}
+
+/** Marks the key of the row as checked, with its list of models, when OpenAI takes it. */
+async function checkStoredKey(): Promise<void> {
+  const scopeOf = (row = readOpenAIConnection()) => ({
+    apiKey: row?.apiKey, projectId: row?.projectId, organizationId: row?.organizationId,
+  });
+  const scope = scopeOf();
+  if (!scope.apiKey) return;
+  const availableModels = await listAvailableOpenAIModels(scope);
+  await changeConnection(async () => {
+    // Another change can have stored another key meanwhile.
+    if (JSON.stringify(scopeOf()) === JSON.stringify(scope)) updateOpenAIConnection({ availableModels });
+  });
+}
+
+type EnvironmentKey = {
   apiKey: string;
   projectId?: string;
   organizationId?: string;
   replace?: boolean;
-}): Promise<"stored" | "replaced" | "kept"> {
+};
+
+function putEnvironmentKey(input: EnvironmentKey): Promise<"stored" | "replaced" | "kept"> {
   return changeConnection(async () => {
     const { nango } = getOpenAIDeps();
     // The calls use the key of the connection service before the one of the row. The

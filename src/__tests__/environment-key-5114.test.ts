@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readOpenAIConnection } from "../connection-store";
 import { _resetOpenAIDepsForTests } from "../deps";
-import { DECLARED_DEFAULT_OPENAI_MODEL } from "../model-rules";
 import { register } from "../register";
 
 type Store = (input: {
@@ -66,10 +65,15 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
 }
 
 describe("a key from the environment (cinatra#5114)", () => {
-  const request = vi.fn();
-  beforeEach(() => { vi.stubGlobal("fetch", request); });
+  const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
+  const lists = (...ids: string[]) => async () => Response.json({ data: ids.map((id) => ({ id })) });
+  beforeEach(() => {
+    vi.stubGlobal("fetch", request);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // Unless a test says more, OpenAI is out of reach.
+    request.mockReset().mockRejectedValue(new TypeError("fetch failed"));
+  });
   afterEach(() => {
-    expect(request).not.toHaveBeenCalled();
     _resetOpenAIDepsForTests();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -142,36 +146,77 @@ describe("a key from the environment (cinatra#5114)", () => {
     expect(await surface.getConfiguredAPIKey()).toBe("env-key");
   });
 
-  it("serves the calls right after the boot, though nobody has checked it", async () => {
-    const { surface, adapter } = activate();
-    // What a chat turn and an agent run ask for: null means that no provider is connected.
-    expect(await adapter.createAdapter()).toBeNull();
-    await surface.storeEnvironmentKey({ apiKey: "env-key" });
-    expect(request).not.toHaveBeenCalled();
+  /** A row whose key a save has checked. */
+  const checked = {
+    apiKey: { ciphertext: "9", iv: "iv" }, projectId: "saved", lastValidatedAt: "2026-01-02T03:04:05.000Z", availableModels: ["old-model"],
+  };
+  const isReady = async (surface: ReturnType<typeof activate>["surface"]) =>
+    surface.isConnectionReady(await surface.getConfiguredConnection());
 
-    request.mockResolvedValue(Response.json({ data: [{ id: DECLARED_DEFAULT_OPENAI_MODEL }] }));
-    expect(await adapter.createAdapter()).not.toBeNull();
+  it("reads as connected after the boot, with the models of its own, when OpenAI takes it", async () => {
+    const { surface, rows, keys } = activate();
+    keys.set("9", "saved-key");
+    rows.set("openai", checked);
+    request.mockImplementation(lists("model-b", "model-a"));
+    expect(await surface.storeEnvironmentKey({ apiKey: "env-key", organizationId: "o", replace: true })).toBe("replaced");
+    expect(await isReady(surface)).toBe(true);
+    expect(readOpenAIConnection()).toMatchObject({ apiKey: "env-key", availableModels: ["model-a", "model-b"] });
+    expect(readOpenAIConnection()?.lastValidatedAt).not.toBe(checked.lastValidatedAt);
+    // The check asks for the key, the project and the organization that the calls use.
     expect(request).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[0][1].headers).toMatchObject({ Authorization: "Bearer env-key" });
-    expect(surface.isConnectionReady(await surface.getConfiguredConnection())).toBe(false);
-    request.mockReset();
+    expect(request.mock.calls[0][1].headers).toEqual({
+      Authorization: "Bearer env-key", "OpenAI-Organization": "o", "OpenAI-Project": "saved",
+    });
   });
 
-  it("does not count as checked, neither a first key nor one in the place of a checked key", async () => {
-    const { surface, rows, keys } = activate();
-    const ready = async () => surface.isConnectionReady(await surface.getConfiguredConnection());
-    await surface.storeEnvironmentKey({ apiKey: "first" });
-    expect(await ready()).toBe(false);
-
+  it.each([
+    ["refuses it", async () => new Response(null, { status: 401 })],
+    ["is out of reach", async () => { throw new TypeError("fetch failed"); }],
+  ])("stays stored and unchecked when OpenAI %s, and the calls still try it", async (_what, answer) => {
+    const { surface, rows, keys, adapter } = activate();
+    expect(await adapter.createAdapter()).toBeNull();
     keys.set("9", "saved-key");
-    rows.set("openai", {
-      apiKey: { ciphertext: "9", iv: "iv" }, lastValidatedAt: "2026-01-02T03:04:05.000Z", availableModels: ["old-model"],
-    });
-    expect(await ready()).toBe(true);
-    await surface.storeEnvironmentKey({ apiKey: "env-key", replace: true });
-    expect(await ready()).toBe(false);
-    // The list of models is the one of the former key.
-    expect(readOpenAIConnection()?.availableModels).toEqual([]);
+    rows.set("openai", checked);
+    expect(await isReady(surface)).toBe(true);
+    request.mockImplementation(answer);
+    expect(await surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).toBe("replaced");
+    expect(await isReady(surface)).toBe(false);
+    // The list of models was the one of the former key.
+    expect(readOpenAIConnection()).toMatchObject({ apiKey: "env-key", availableModels: [] });
+    // What a chat turn and an agent run ask for: null means that no provider is connected.
+    expect(await adapter.createAdapter()).not.toBeNull();
+  });
+
+  it("waits no longer for OpenAI than the check does", async () => {
+    const limit = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(limit.signal);
+    const { surface } = activate();
+    request.mockImplementation((_url, { signal }) => new Promise((_answer, fail) => {
+      signal!.addEventListener("abort", () => fail(signal!.reason));
+      limit.abort(new DOMException("too late", "TimeoutError"));
+    }));
+    expect(await surface.storeEnvironmentKey({ apiKey: "silent-key" })).toBe("stored");
+    expect(timeout.mock.calls).toEqual([[5_000]]);
+    expect(await isReady(surface)).toBe(false);
+  });
+
+  it("does not mark another key that a change stored while the check ran", async () => {
+    const { surface } = activate();
+    let answer!: (response: Response) => void;
+    request.mockReturnValueOnce(new Promise((done) => { answer = done; }));
+    const first = surface.storeEnvironmentKey({ apiKey: "slow-key" });
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    expect(await surface.storeEnvironmentKey({ apiKey: "next-key", replace: true })).toBe("replaced");
+    answer(await lists("model-of-the-slow-key")());
+    expect(await first).toBe("stored");
+    expect(readOpenAIConnection()).toMatchObject({ apiKey: "next-key", availableModels: [] });
+    expect(await isReady(surface)).toBe(false);
+  });
+
+  it("sends no request when it is kept out", async () => {
+    const { surface } = activate({ serviceKey: "service-key" });
+    expect(await surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("kept");
+    expect(request).not.toHaveBeenCalled();
   });
 
   it("says stored when the host asks to replace and no key is there", async () => {
