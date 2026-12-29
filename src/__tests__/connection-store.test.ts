@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi, onTestFinished } from "vitest";
 import {
   clearOpenAIConnection,
   readOpenAIConnection,
@@ -334,7 +334,7 @@ it("propagates sealing failure without writing anything", () => {
 
 const SETTINGS = {
   projectId: "proj_made-up", organizationId: "org-made-up", defaultModel: "made-up-model", serviceTier: "priority",
-  loggingEnabled: false, promptCachingEnabled: true, availableModels: ["made-up-model"],
+  loggingEnabled: true, promptCachingEnabled: true, availableModels: ["made-up-model"],
 };
 
 it.each([
@@ -346,10 +346,14 @@ it.each([
   }],
 ])("states the stored settings, and nothing of the key, when %s", (_name, change) => {
   const host = activate();
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-01-02T03:04:05.000Z") });
+  onTestFinished(() => { vi.useRealTimers(); });
   updateOpenAIConnection({ ...SETTINGS, serviceTier: "priority", sealedApiKey: sealOpenAIKey("a made-up key") });
+  vi.setSystemTime(new Date("2026-02-03T04:05:06.000Z"));
   change(host);
 
-  expect(connector.readStoredOpenAISettings()).toEqual({ ...SETTINGS, lastValidatedAt: expect.any(String) });
+  expect(connector.readStoredOpenAISettings()).toEqual({ ...SETTINGS, lastValidatedAt: "2026-01-02T03:04:05.000Z" });
+  expect(host.decryptSecret).not.toHaveBeenCalled();
 });
 
 it("states no settings when none are stored", () => {

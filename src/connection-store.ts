@@ -54,22 +54,25 @@ export function hasStoredOpenAIKey(): boolean {
   return isRecord(row) && row.apiKey !== undefined && row.apiKey !== null && row.apiKey !== "";
 }
 
-export function readOpenAIConnection(): OpenAIConnection | null {
-  const row = readRow();
-  if (!row) return null;
-  const { apiKey, ...settings } = row;
-  const deps = getOpenAIDeps();
-  const development = deps.isAppDevelopmentMode();
-  const connection: OpenAIConnection = {
+function settingsOf(row: StoredConnection): Omit<OpenAIConnection, "apiKey"> {
+  const { apiKey: _apiKey, ...settings } = row;
+  const development = getOpenAIDeps().isAppDevelopmentMode();
+  return {
     ...settings,
     serviceTier: settings.serviceTier ?? (development ? "flex" : "default"),
     loggingEnabled: settings.loggingEnabled ?? false,
     promptCachingEnabled: settings.promptCachingEnabled ?? development,
     availableModels: settings.availableModels ?? [],
   };
-  if (apiKey) {
+}
+
+export function readOpenAIConnection(): OpenAIConnection | null {
+  const row = readRow();
+  if (!row) return null;
+  const connection: OpenAIConnection = settingsOf(row);
+  if (row.apiKey) {
     try {
-      connection.apiKey = deps.decryptSecret(apiKey, KEY_AAD);
+      connection.apiKey = getOpenAIDeps().decryptSecret(row.apiKey, KEY_AAD);
     } catch {
       // The instance key may be unavailable. Settings are still usable.
     }
@@ -78,12 +81,11 @@ export function readOpenAIConnection(): OpenAIConnection | null {
 }
 
 /** The stored settings that are no secret, for a page that shows them. They are there also when
- *  no key is stored or the stored one cannot be read; whether a key is stored is not stated. */
+ *  no key is stored or the stored one cannot be read; whether a key is stored is not stated.
+ *  The key is not decrypted. */
 export function readStoredOpenAISettings(): Omit<OpenAIConnection, "apiKey"> | null {
-  const connection = readOpenAIConnection();
-  if (!connection) return null;
-  const { apiKey: _apiKey, ...settings } = connection;
-  return settings;
+  const row = readRow();
+  return row && settingsOf(row);
 }
 
 export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
