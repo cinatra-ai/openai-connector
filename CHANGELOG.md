@@ -6,6 +6,7 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
+- Added: the host can hand over a key that the environment supplies, through `storeEnvironmentKey`. The connector stores it if none is stored yet. A stored key stays, also one that cannot be read, unless the host asks to replace it. A key that the connection service holds always stays.
 - Added: the connector takes the host's tool `web_fetch`, which opens a web page at a given address, and states so with `webFetch`. OpenAI opens the page with its web search, once for a call that offers both tools. A call whose model does not think is refused with a sentence, because OpenAI opens pages with reasoning models only.
 - Changed: The OpenAI connector now stores its own connection settings and encrypted API key. If you saved a key before this change, enter it once more.
 - Changed: a connection without a chosen model uses the newest Astra model in OpenAI's own model list (`gpt-<version>-astra`; no preview or dated variant) for a call that names none. Each process reads the list with its first call and then once a day, and stores nothing. When the list cannot be read or holds no such model, the last answer for the same key in this process stays, and without one the declared default, now `gpt-6.3-astra`. A saved model stays a choice.
