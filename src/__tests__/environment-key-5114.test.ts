@@ -73,8 +73,15 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
 describe("a key from the environment (cinatra#5114)", () => {
   /** What was sent to OpenAI: the last part of the address and the headers that name the account. */
   let sent: Array<{ to: string; key: string | null; project: string | null; organization: string | null }>;
+  /** How OpenAI answers the question for its models. */
+  let models: (signal: AbortSignal | null | undefined) => Response | Promise<Response>;
+  const outOfReach = () => { throw new TypeError("fetch failed"); };
+  const lists = (...ids: string[]) => () => Response.json({ data: ids.map((id) => ({ id })) });
+  const checksOf = () => sent.filter(({ to }) => to === "models");
   beforeEach(() => {
     sent = [];
+    // Unless a test says more, the check gets no answer and the key stays unchecked.
+    models = outOfReach;
     vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
       const to = String(url instanceof Request ? url.url : url).split("/").at(-1)!;
       const headers = new Headers(init?.headers);
@@ -82,7 +89,8 @@ describe("a key from the environment (cinatra#5114)", () => {
         to, key: headers.get("authorization"),
         project: headers.get("openai-project"), organization: headers.get("openai-organization"),
       });
-      return Response.json(to === "models" ? { data: [{ id: "made-up-model" }] } : {
+      if (to === "models") return models(init?.signal);
+      return Response.json({
         id: "resp_1", object: "response", status: "completed", incomplete_details: null,
         output: [{
           id: "msg_1", type: "message", role: "assistant", status: "completed",
@@ -124,9 +132,8 @@ describe("a key from the environment (cinatra#5114)", () => {
     expect(await host.adapter.createAdapter()).toBeNull();
     expect(await host.surface.storeEnvironmentKey({ apiKey: " env-key ", projectId: "p", organizationId: "o" })).toBe("stored");
     expect(JSON.stringify(host.rows.get("openai"))).not.toContain("env-key");
-    // Nobody is signed in at boot, and OpenAI is not asked.
+    // Nobody is signed in at boot.
     expect(host.guard).not.toHaveBeenCalled();
-    expect(sent).toEqual([]);
     expect(await isReady(host)).toBe(false);
     expect(await callOf(host)).toEqual({ key: "Bearer env-key", project: "p", organization: "o" });
   });
@@ -166,7 +173,10 @@ describe("a key from the environment (cinatra#5114)", () => {
   ])("never touches a key that the connection service holds (replace: %s, service on: %s, a key in the row too: %s)", async (replace, on, inRow) => {
     const host = inRow ? withSavedKey({ serviceKey: "service-key" }) : activate({ serviceKey: "service-key" });
     host.service.configured = on;
+    if (inRow) host.rows.set("openai", { ...checked, lastValidatedAt: undefined });
+    models = lists("model-a");
     expect(await host.surface.storeEnvironmentKey({ apiKey: "env-key", replace })).toBe("kept");
+    expect(sent).toEqual([]);
     for (const change of [host.write, host.clearRecords, host.saveRecord, host.deleteRemote]) expect(change).not.toHaveBeenCalled();
     host.service.configured = true;
     expect(await callOf(host)).toMatchObject({ key: "Bearer service-key" });
@@ -209,6 +219,83 @@ describe("a key from the environment (cinatra#5114)", () => {
     await expect(host.surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).rejects.toThrow("made-up failure");
     expect(host.rows.get("openai")).toBe(checked);
     expect(await callOf(host)).toMatchObject({ key: "Bearer saved-key" });
+  });
+
+  it("reads as connected after the boot, with the models of its own, when OpenAI takes it", async () => {
+    const host = withSavedKey();
+    models = lists("model-b", "model-a");
+    expect(await host.surface.storeEnvironmentKey({ apiKey: "env-key", organizationId: "o", replace: true })).toBe("replaced");
+    // The check asks with the key, the project and the organization that the calls use.
+    expect(sent).toEqual([{ to: "models", key: "Bearer env-key", project: "saved", organization: "o" }]);
+    expect(await isReady(host)).toBe(true);
+    expect(readOpenAIConnection()).toMatchObject({
+      apiKey: "env-key", defaultModel: "chosen", loggingEnabled: true, availableModels: ["model-a", "model-b"],
+    });
+    expect(readOpenAIConnection()?.lastValidatedAt).not.toBe(checked.lastValidatedAt);
+  });
+
+  it.each<[string, () => Response]>([
+    ["refuses it", () => new Response(null, { status: 401 })], ["is out of reach", outOfReach],
+  ])("stays stored and unchecked when OpenAI %s, and a call still goes out with it", async (_what, answer) => {
+    const host = activate();
+    models = answer;
+    expect(await host.surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("stored");
+    expect(sent).toEqual([{ to: "models", key: "Bearer env-key", project: null, organization: null }]);
+    expect(await isReady(host)).toBe(false);
+    expect(await callOf(host)).toMatchObject({ key: "Bearer env-key" });
+  });
+
+  it("waits five seconds for OpenAI, then ends the request and keeps the key", async () => {
+    const limit = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(limit.signal);
+    const ended = vi.fn();
+    try {
+      const host = activate();
+      models = (signal) => new Promise((_answer, fail) => {
+        signal?.addEventListener("abort", () => { ended(); fail(signal.reason); });
+      });
+      const outcome = vi.fn();
+      const storing = host.surface.storeEnvironmentKey({ apiKey: "env-key" }).then(outcome);
+      await vi.waitFor(() => expect(checksOf()).toHaveLength(1));
+      expect(timeout.mock.calls).toEqual([[5_000]]);
+      expect(outcome).not.toHaveBeenCalled();
+      limit.abort(new DOMException("too late", "TimeoutError"));
+      // The request itself hears of the limit; without its signal it would go on.
+      expect(ended).toHaveBeenCalledTimes(1);
+      await storing;
+      expect(outcome).toHaveBeenCalledWith("stored");
+      expect(await isReady(host)).toBe(false);
+      expect(readOpenAIConnection()?.apiKey).toBe("env-key");
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("is checked by the next boot when the first one could not reach OpenAI, and then no more", async () => {
+    const host = activate();
+    const boot = () => host.surface.storeEnvironmentKey({ apiKey: "env-key" });
+    expect(await boot()).toBe("stored");
+    expect(await isReady(host)).toBe(false);
+    models = lists("model-a");
+    expect(await boot()).toBe("kept");
+    expect(await isReady(host)).toBe(true);
+    expect(readOpenAIConnection()).toMatchObject({ apiKey: "env-key", availableModels: ["model-a"] });
+    expect(await boot()).toBe("kept");
+    expect(checksOf()).toHaveLength(2);
+  });
+
+  it("does not mark another key that was stored while OpenAI was asked", async () => {
+    const host = activate();
+    let answer!: (response: Response) => void;
+    models = () => new Promise((done) => { answer = done; });
+    const first = host.surface.storeEnvironmentKey({ apiKey: "slow-key" });
+    await vi.waitFor(() => expect(checksOf()).toHaveLength(1));
+    models = outOfReach;
+    expect(await host.surface.storeEnvironmentKey({ apiKey: "next-key", replace: true })).toBe("replaced");
+    answer(lists("model-of-the-slow-key")());
+    expect(await first).toBe("stored");
+    expect(readOpenAIConnection()).toMatchObject({ apiKey: "next-key", availableModels: [] });
+    expect(await isReady(host)).toBe(false);
   });
 
   it("says stored when the host asks to replace and no key is there", async () => {

@@ -89,14 +89,40 @@ function changeConnection<T>(change: () => Promise<T>, errorRedirectTo?: string)
 /**
  * Stores a key that the environment supplies in the row of this connector: when no key
  * is stored, or with `replace` in place of the one in the row. The host calls it at boot,
- * when nobody is signed in. It asks OpenAI nothing, so the key counts as unchecked.
+ * when nobody is signed in. A key of the row that is not checked then gets the check of a
+ * save, also one that an earlier boot stored. The key stays stored when the check fails.
  */
-export function storeEnvironmentKey(input: {
+export async function storeEnvironmentKey(input: EnvironmentKey): Promise<"stored" | "replaced" | "kept"> {
+  const outcome = await putEnvironmentKey(input);
+  await checkStoredKey().catch(() => {});
+  return outcome;
+}
+
+/** Marks the key of the row as checked, with its list of models, when OpenAI takes it.
+ *  With a key in the connection service the row is left alone, also while the service is off. */
+async function checkStoredKey(): Promise<void> {
+  const uncheckedKey = () => {
+    const row = readOpenAIConnection();
+    if (!row?.apiKey || row.lastValidatedAt || getOpenAIDeps().nango.getPrimarySavedConnection("openai")) return null;
+    return { apiKey: row.apiKey, projectId: row.projectId, organizationId: row.organizationId };
+  };
+  const key = uncheckedKey();
+  if (!key) return;
+  const availableModels = await listAvailableOpenAIModels(key);
+  await changeConnection(async () => {
+    // Another change can have stored another key while OpenAI was asked.
+    if (JSON.stringify(uncheckedKey()) === JSON.stringify(key)) updateOpenAIConnection({ availableModels });
+  });
+}
+
+type EnvironmentKey = {
   apiKey: string;
   projectId?: string;
   organizationId?: string;
   replace?: boolean;
-}): Promise<"stored" | "replaced" | "kept"> {
+};
+
+function putEnvironmentKey(input: EnvironmentKey): Promise<"stored" | "replaced" | "kept"> {
   return changeConnection(async () => {
     // The calls use the key of the connection service before the one of the row, so a key
     // written to the row would not reach them. That key is not for this function to
