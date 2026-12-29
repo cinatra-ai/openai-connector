@@ -77,6 +77,15 @@ export function readOpenAIConnection(): OpenAIConnection | null {
   return connection;
 }
 
+/** The stored settings that are no secret, for a page that shows them. They are there also when
+ *  no key is stored or the stored one cannot be read; whether a key is stored is not stated. */
+export function readStoredOpenAISettings(): Omit<OpenAIConnection, "apiKey"> | null {
+  const connection = readOpenAIConnection();
+  if (!connection) return null;
+  const { apiKey: _apiKey, ...settings } = connection;
+  return settings;
+}
+
 export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   const deps = getOpenAIDeps();
   const row = readRow() ?? {};

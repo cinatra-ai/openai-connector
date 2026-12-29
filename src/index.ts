@@ -9,8 +9,10 @@ import { latestModel, listModels, ModelListError } from "./latest-model";
 import { withoutKey } from "./without-key";
 import { effortFor, outputLimitFor, serviceTierFor } from "./model-rules";
 
-// For the host's own page of the providers, which offers "Latest" as well.
+// For the host's own page of the providers, which offers "Latest" as well and shows the
+// stored settings also when no key can be read.
 export { LATEST_MODEL_OPTION } from "./model-rules";
+export { readStoredOpenAISettings } from "./connection-store";
 
 // Re-exported from the cycle-safe leaf (./log-capture-channel) — defining the
 // `const` in the barrel caused an ESM Temporal Dead Zone ReferenceError
