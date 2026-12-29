@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi, onTestFinished } from "vitest";
 import {
   clearOpenAIConnection,
   readOpenAIConnection,
@@ -7,6 +7,7 @@ import {
   updateOpenAILoggingEnabled,
 } from "../connection-store";
 import { _resetOpenAIDepsForTests } from "../deps";
+import * as connector from "../index";
 import { register } from "../register";
 
 vi.mock("next/navigation", () => ({
@@ -329,4 +330,33 @@ it("propagates sealing failure without writing anything", () => {
   encryptSecret.mockImplementationOnce(() => { throw new Error("missing instance key"); });
   expect(() => updateOpenAIConnection({ sealedApiKey: sealOpenAIKey("fake") })).toThrow("missing instance key");
   expect(write).not.toHaveBeenCalled();
+});
+
+const SETTINGS = {
+  projectId: "proj_made-up", organizationId: "org-made-up", defaultModel: "made-up-model", serviceTier: "priority",
+  loggingEnabled: true, promptCachingEnabled: true, availableModels: ["made-up-model"],
+};
+
+it.each([
+  ["the key can be read", (_host: ReturnType<typeof activate>) => {}],
+  ["the key cannot be read", (host: ReturnType<typeof activate>) => host.keys.clear()],
+  ["no key is stored", (host: ReturnType<typeof activate>) => {
+    const { apiKey: _apiKey, ...row } = host.rows.get("openai") as Record<string, unknown>;
+    host.rows.set("openai", row);
+  }],
+])("states the stored settings, and nothing of the key, when %s", (_name, change) => {
+  const host = activate();
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-01-02T03:04:05.000Z") });
+  onTestFinished(() => { vi.useRealTimers(); });
+  updateOpenAIConnection({ ...SETTINGS, serviceTier: "priority", sealedApiKey: sealOpenAIKey("a made-up key") });
+  vi.setSystemTime(new Date("2026-02-03T04:05:06.000Z"));
+  change(host);
+
+  expect(connector.readStoredOpenAISettings()).toEqual({ ...SETTINGS, lastValidatedAt: "2026-01-02T03:04:05.000Z" });
+  expect(host.decryptSecret).not.toHaveBeenCalled();
+});
+
+it("states no settings when none are stored", () => {
+  activate();
+  expect(connector.readStoredOpenAISettings()).toBeNull();
 });

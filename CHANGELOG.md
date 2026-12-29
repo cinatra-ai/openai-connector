@@ -6,6 +6,7 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
+- Added: `readStoredOpenAISettings` gives the host the stored settings that are no secret, such as the service tier, the default model, the project, the organization and the time of the last check. They are there also when no key is stored or the stored one cannot be read. The key is never part of them.
 - Added: the host can hand over a key that the environment supplies, through `storeEnvironmentKey`. The connector stores it if none is stored yet. A stored key stays, also one that cannot be read, unless the host asks to replace it. A key that the connection service holds always stays.
 - Added: the connector takes the host's tool `web_fetch`, which opens a web page at a given address, and states so with `webFetch`. OpenAI opens the page with its web search, once for a call that offers both tools. A call whose model does not think is refused with a sentence, because OpenAI opens pages with reasoning models only.
 - Changed: The OpenAI connector now stores its own connection settings and encrypted API key. If you saved a key before this change, enter it once more.
