@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readOpenAIConnection } from "../connection-store";
 import { _resetOpenAIDepsForTests } from "../deps";
+import { DECLARED_DEFAULT_OPENAI_MODEL } from "../model-rules";
 import { register } from "../register";
 
 type Store = (input: {
@@ -49,17 +50,19 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
     getConfiguredConnection(): Promise<unknown>;
     isConnectionReady(connection?: unknown): boolean;
   };
+  let adapter!: { createAdapter(): Promise<object | null> };
   register({
     capabilities: {
       resolveProviders: (id: string) => services[id] ? [{ impl: services[id] }] : [],
-      registerProvider(id: string, provider: { impl: typeof surface }) {
-        if (id === "llm-provider-surface") surface = provider.impl;
+      registerProvider(id: string, provider: { impl: unknown }) {
+        if (id === "llm-provider-surface") surface = provider.impl as typeof surface;
+        if (id === "llm-provider-adapter") adapter = provider.impl as typeof adapter;
       },
     },
     logger: { capture: async () => {} },
     ui: { registerAction() {} },
   } as never);
-  return { rows, keys, write, encryptSecret, guard, clearRecords, surface, service };
+  return { rows, keys, write, encryptSecret, guard, clearRecords, surface, adapter, service };
 }
 
 describe("a key from the environment (cinatra#5114)", () => {
@@ -137,6 +140,21 @@ describe("a key from the environment (cinatra#5114)", () => {
     expect(await surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).toBe("replaced");
     service.configured = true;
     expect(await surface.getConfiguredAPIKey()).toBe("env-key");
+  });
+
+  it("serves the calls right after the boot, though nobody has checked it", async () => {
+    const { surface, adapter } = activate();
+    // What a chat turn and an agent run ask for: null means that no provider is connected.
+    expect(await adapter.createAdapter()).toBeNull();
+    await surface.storeEnvironmentKey({ apiKey: "env-key" });
+    expect(request).not.toHaveBeenCalled();
+
+    request.mockResolvedValue(Response.json({ data: [{ id: DECLARED_DEFAULT_OPENAI_MODEL }] }));
+    expect(await adapter.createAdapter()).not.toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][1].headers).toMatchObject({ Authorization: "Bearer env-key" });
+    expect(surface.isConnectionReady(await surface.getConfiguredConnection())).toBe(false);
+    request.mockReset();
   });
 
   it("does not count as checked, neither a first key nor one in the place of a checked key", async () => {
