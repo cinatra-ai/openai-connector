@@ -47,6 +47,11 @@ function readRow(): StoredConnection | null {
   return row;
 }
 
+/** Whether a key is stored, also one that cannot be read. */
+export function hasStoredOpenAIKey(): boolean {
+  return readRow()?.apiKey !== undefined;
+}
+
 export function readOpenAIConnection(): OpenAIConnection | null {
   const row = readRow();
   if (!row) return null;
@@ -83,6 +88,22 @@ export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   if (input.availableModels !== undefined) row.availableModels = input.availableModels;
   row.lastValidatedAt = new Date().toISOString();
   deps.writeConnectorConfigToDatabase(ROW_ID, row);
+}
+
+/** Store a key that nobody has checked. The row no longer counts as checked, and
+ *  the list of models goes, because it is the one of the former key. */
+export function storeUncheckedOpenAIKey(input: {
+  sealedApiKey: SealedSecret;
+  projectId?: string;
+  organizationId?: string;
+}): void {
+  const row = readRow() ?? {};
+  row.apiKey = requireSealedKey(input.sealedApiKey);
+  if (input.projectId) row.projectId = input.projectId;
+  if (input.organizationId) row.organizationId = input.organizationId;
+  delete row.lastValidatedAt;
+  row.availableModels = [];
+  getOpenAIDeps().writeConnectorConfigToDatabase(ROW_ID, row);
 }
 
 export function clearOpenAIConnection(): void {
