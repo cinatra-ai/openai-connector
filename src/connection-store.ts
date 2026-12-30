@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { getOpenAIDeps, type SealedSecret } from "./deps";
 import type { OpenAIConnection, OpenAIConnectionUpdate } from "./openai-connection-types";
 
 const ROW_ID = "openai";
+const CHECK_ID = "openai-key-check";
 const KEY_AAD = "@cinatra-ai/openai-connector:apiKey";
 
 type StoredConnection = Omit<OpenAIConnection, "apiKey"> & { apiKey?: SealedSecret };
@@ -44,7 +46,41 @@ function readRow(): StoredConnection | null {
   if (Array.isArray(availableModels) && availableModels.every((model) => typeof model === "string")) {
     row.availableModels = availableModels;
   }
+  if (row.apiKey && !row.lastValidatedAt) Object.assign(row, readKeyCheck(row));
   return row;
+}
+
+/** Names the stored key with the account it is used for, and shows nothing of it. */
+function digestOf({ apiKey, projectId, organizationId }: StoredConnection): string {
+  return createHash("sha256")
+    .update(JSON.stringify([apiKey?.ciphertext, apiKey?.iv, projectId, organizationId]))
+    .digest("hex");
+}
+
+// The result of a check made after the key was stored. It has a record of its own: a write
+// to the row could hit a key that another process stored since, and the host has no write
+// with a condition. It counts only for the key it names.
+function readKeyCheck(row: StoredConnection): Pick<StoredConnection, "lastValidatedAt" | "availableModels"> | null {
+  const check = getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(CHECK_ID, null);
+  if (!isRecord(check) || check.key !== digestOf(row)) return null;
+  const { lastValidatedAt, availableModels } = check;
+  return typeof lastValidatedAt === "string" && Array.isArray(availableModels) ? { lastValidatedAt, availableModels } : null;
+}
+
+/** The key of the row when it can be read and nobody has checked it, with what the check
+ *  needs and the way to record that OpenAI took it. */
+export function readUncheckedOpenAIKey() {
+  const row = readRow();
+  if (!row?.apiKey || row.lastValidatedAt) return null;
+  const { projectId, organizationId } = row;
+  return {
+    connection: { apiKey: getOpenAIDeps().decryptSecret(row.apiKey, KEY_AAD), projectId, organizationId },
+    recordCheck(availableModels: string[]): void {
+      getOpenAIDeps().writeConnectorConfigToDatabase(CHECK_ID, {
+        key: digestOf(row), lastValidatedAt: new Date().toISOString(), availableModels,
+      });
+    },
+  };
 }
 
 /** Whether a key is stored, also one that cannot be read. It asks the row itself, because

@@ -19,6 +19,7 @@ import {
   hasStoredOpenAIKey,
   readOpenAIConnection,
   sealOpenAIKey,
+  readUncheckedOpenAIKey,
   storeUncheckedOpenAIKey,
   updateOpenAIConnection,
 } from "./connection-store";
@@ -98,21 +99,12 @@ export async function storeEnvironmentKey(input: EnvironmentKey): Promise<"store
   return outcome;
 }
 
-/** Marks the key of the row as checked, with its list of models, when OpenAI takes it.
- *  With a key in the connection service the row is left alone, also while the service is off. */
+/** Records that OpenAI takes the key of the row, with its list of models. With a key in the
+ *  connection service nothing is checked, also while the service is off. */
 async function checkStoredKey(): Promise<void> {
-  const uncheckedKey = () => {
-    const row = readOpenAIConnection();
-    if (!row?.apiKey || row.lastValidatedAt || getOpenAIDeps().nango.getPrimarySavedConnection("openai")) return null;
-    return { apiKey: row.apiKey, projectId: row.projectId, organizationId: row.organizationId };
-  };
-  const key = uncheckedKey();
-  if (!key) return;
-  const availableModels = await listAvailableOpenAIModels(key);
-  await changeConnection(async () => {
-    // Another change can have stored another key while OpenAI was asked.
-    if (JSON.stringify(uncheckedKey()) === JSON.stringify(key)) updateOpenAIConnection({ availableModels });
-  });
+  if (getOpenAIDeps().nango.getPrimarySavedConnection("openai")) return;
+  const key = readUncheckedOpenAIKey();
+  if (key) key.recordCheck(await listAvailableOpenAIModels(key.connection));
 }
 
 type EnvironmentKey = {

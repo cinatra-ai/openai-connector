@@ -298,6 +298,58 @@ describe("a key from the environment (cinatra#5114)", () => {
     expect(await isReady(host)).toBe(false);
   });
 
+  // Another process can write the row at any time, so the check itself never writes it.
+  type Row = { apiKey: { ciphertext: string; iv: string } };
+  it.each<[string, (row: Row) => object]>([
+    ["another key", ({ apiKey }) => ({ apiKey: { ...apiKey, ciphertext: "8" } })],
+    ["another iv", ({ apiKey }) => ({ apiKey: { ...apiKey, iv: "other" } })],
+    ["another project", () => ({ projectId: "other" })],
+    ["another organization", () => ({ organizationId: "other" })],
+  ])("says nothing about %s that another process stored meanwhile, and leaves it", async (_what, change) => {
+    const host = activate();
+    host.keys.set("8", "other-key");
+    let row: unknown;
+    models = () => {
+      const stored = host.rows.get("openai") as Row;
+      row = { ...stored, ...change(stored) };
+      host.rows.set("openai", row);
+      return lists("model-a")();
+    };
+    expect(await host.surface.storeEnvironmentKey({ apiKey: "env-key", projectId: "p", organizationId: "o" })).toBe("stored");
+    expect(host.rows.get("openai")).toBe(row);
+    expect(await isReady(host)).toBe(false);
+    expect(readOpenAIConnection()?.availableModels).toEqual([]);
+  });
+
+  it("writes the row once and the result of the check beside it, without the key", async () => {
+    const host = activate();
+    models = lists("model-a");
+    await host.surface.storeEnvironmentKey({ apiKey: "env-key" });
+    expect(host.write.mock.calls.map(([id]) => id)).toEqual(["openai", "openai-key-check"]);
+    expect(host.rows.get("openai-key-check")).toEqual({
+      key: expect.stringMatching(/^[0-9a-f]{64}$/), lastValidatedAt: expect.any(String), availableModels: ["model-a"],
+    });
+  });
+
+  it("does not wait for another change to record the check", async () => {
+    const host = activate();
+    let answer!: (response: Response) => void;
+    models = () => new Promise((done) => { answer = done; });
+    const storing = host.surface.storeEnvironmentKey({ apiKey: "env-key" });
+    await vi.waitFor(() => expect(checksOf()).toHaveLength(1));
+    let release!: () => void;
+    host.clearRecords.mockReturnValueOnce(new Promise<void>((done) => { release = done; }));
+    const disconnect = host.surface.actions.clearConnection().catch(() => {});
+    await vi.waitFor(() => expect(host.clearRecords).toHaveBeenCalledTimes(1));
+    answer(lists("model-a")());
+    expect(await storing).toBe("stored");
+    release();
+    await disconnect;
+    // The key is gone, and the result of its check marks nothing.
+    expect(readOpenAIConnection()).toMatchObject({ availableModels: [] });
+    expect(readOpenAIConnection()?.lastValidatedAt).toBeUndefined();
+  });
+
   it("says stored when the host asks to replace and no key is there", async () => {
     const { surface } = activate();
     expect(await surface.storeEnvironmentKey({ apiKey: "env-key", replace: true })).toBe("stored");
