@@ -16,10 +16,9 @@ import { z } from "zod";
 import { getOpenAIDeps, type SealedSecret } from "./deps";
 import {
   clearOpenAIConnection,
-  hasStoredOpenAIKey,
+  planEnvironmentKey,
   readOpenAIConnection,
   sealOpenAIKey,
-  storeUncheckedOpenAIKey,
   updateOpenAIConnection,
 } from "./connection-store";
 import { ModelListError } from "./latest-model";
@@ -89,33 +88,29 @@ function changeConnection<T>(change: () => Promise<T>, errorRedirectTo?: string)
 /**
  * Stores a key that the environment supplies in the row of this connector: when no key
  * is stored, or with `replace` in place of the one in the row. The host calls it at boot,
- * when nobody is signed in. It asks OpenAI nothing, so the key counts as unchecked.
+ * when nobody is signed in. OpenAI is asked first, so the key is written once, together with
+ * its models. When OpenAI does not take it or gives no answer, it is stored as unchecked, and
+ * the next call asks again for a key of the row that nobody has checked.
  */
-export function storeEnvironmentKey(input: {
-  apiKey: string;
-  projectId?: string;
-  organizationId?: string;
-  replace?: boolean;
-}): Promise<"stored" | "replaced" | "kept"> {
+export function storeEnvironmentKey(
+  input: Parameters<typeof planEnvironmentKey>[0],
+): Promise<"stored" | "replaced" | "kept"> {
   return changeConnection(async () => {
     // The calls use the key of the connection service before the one of the row, so a key
     // written to the row would not reach them. That key is not for this function to
     // replace. The saved pointer counts also while the service is off: it works again after.
-    if (getOpenAIDeps().nango.getPrimarySavedConnection("openai")) return "kept";
-    const stored = hasStoredOpenAIKey();
-    if (stored && !input.replace) return "kept";
+    const plan = () =>
+      getOpenAIDeps().nango.getPrimarySavedConnection("openai") ? { outcome: "kept" as const } : planEnvironmentKey(input);
 
-    const apiKey = input.apiKey.trim();
-    if (!apiKey) throw new Error("The environment supplies no OpenAI key.");
-    let sealedApiKey: SealedSecret;
-    try {
-      sealedApiKey = sealOpenAIKey(apiKey);
-    } catch {
-      // Our own words only: another text can quote the key.
-      throw new Error("The OpenAI key of the environment could not be stored.");
-    }
-    storeUncheckedOpenAIKey({ sealedApiKey, projectId: input.projectId, organizationId: input.organizationId });
-    return stored ? "replaced" : "stored";
+    const { outcome, connection } = plan();
+    if (!connection) return outcome;
+    const models = await listAvailableOpenAIModels(connection).catch(() => undefined);
+
+    // Another process can have changed the connection meanwhile, so the row is read again.
+    // From here on nothing is waited for.
+    const now = plan();
+    now.write?.(JSON.stringify(now.connection) === JSON.stringify(connection) ? models : undefined);
+    return now.outcome;
   });
 }
 
