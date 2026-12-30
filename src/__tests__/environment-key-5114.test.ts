@@ -25,7 +25,7 @@ function activate({ serviceKey }: { serviceKey?: string } = {}) {
   const encryptSecret = vi.fn((key: string) => {
     const ciphertext = String(keys.size + 1);
     keys.set(ciphertext, key);
-    return { ciphertext, iv: "iv" };
+    return { ciphertext, iv: `iv-${ciphertext}` };
   });
   const guard = vi.fn(async () => {});
   const clearRecords = vi.fn(async () => { saved = null; });
@@ -299,19 +299,16 @@ describe("a key from the environment (cinatra#5114)", () => {
   });
 
   // Another process can write the row at any time, so the check itself never writes it.
-  type Row = { apiKey: { ciphertext: string; iv: string } };
-  it.each<[string, (row: Row) => object]>([
-    ["another key", ({ apiKey }) => ({ apiKey: { ...apiKey, ciphertext: "8" } })],
-    ["another iv", ({ apiKey }) => ({ apiKey: { ...apiKey, iv: "other" } })],
-    ["another project", () => ({ projectId: "other" })],
-    ["another organization", () => ({ organizationId: "other" })],
+  it.each([
+    ["another key", { apiKey: { ciphertext: "8", iv: "iv-8" } }],
+    ["another project", { projectId: "other" }],
+    ["another organization", { organizationId: "other" }],
   ])("says nothing about %s that another process stored meanwhile, and leaves it", async (_what, change) => {
     const host = activate();
     host.keys.set("8", "other-key");
     let row: unknown;
     models = () => {
-      const stored = host.rows.get("openai") as Row;
-      row = { ...stored, ...change(stored) };
+      row = { ...(host.rows.get("openai") as object), ...change };
       host.rows.set("openai", row);
       return lists("model-a")();
     };
@@ -327,8 +324,22 @@ describe("a key from the environment (cinatra#5114)", () => {
     await host.surface.storeEnvironmentKey({ apiKey: "env-key" });
     expect(host.write.mock.calls.map(([id]) => id)).toEqual(["openai", "openai-key-check"]);
     expect(host.rows.get("openai-key-check")).toEqual({
-      key: expect.stringMatching(/^[0-9a-f]{64}$/), lastValidatedAt: expect.any(String), availableModels: ["model-a"],
+      key: JSON.stringify(["iv-1", null, null]), lastValidatedAt: expect.any(String), availableModels: ["model-a"],
     });
+  });
+
+  it.each([
+    ["its models are not all texts", { availableModels: ["model-a", 7] }],
+    ["its models are no list", { availableModels: "model-a" }],
+    ["it has no time", { lastValidatedAt: undefined }],
+  ])("does not count the record of a check when %s", async (_what, change) => {
+    const host = activate();
+    models = lists("model-a");
+    await host.surface.storeEnvironmentKey({ apiKey: "env-key" });
+    expect(await isReady(host)).toBe(true);
+    host.rows.set("openai-key-check", { ...(host.rows.get("openai-key-check") as object), ...change });
+    expect(await isReady(host)).toBe(false);
+    expect(readOpenAIConnection()?.availableModels).toEqual([]);
   });
 
   it("does not wait for another change to record the check", async () => {
@@ -343,6 +354,8 @@ describe("a key from the environment (cinatra#5114)", () => {
     await vi.waitFor(() => expect(host.clearRecords).toHaveBeenCalledTimes(1));
     answer(lists("model-a")());
     expect(await storing).toBe("stored");
+    // The check is recorded while the disconnect still waits.
+    expect(host.rows.get("openai-key-check")).toMatchObject({ availableModels: ["model-a"] });
     release();
     await disconnect;
     // The key is gone, and the result of its check marks nothing.

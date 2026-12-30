@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { getOpenAIDeps, type SealedSecret } from "./deps";
 import type { OpenAIConnection, OpenAIConnectionUpdate } from "./openai-connection-types";
 
@@ -14,6 +13,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isSealedSecret(value: unknown): value is SealedSecret {
   return isRecord(value) && typeof value.ciphertext === "string" && typeof value.iv === "string";
+}
+
+function isListOfTexts(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
 }
 
 function requireSealedKey(value: unknown): SealedSecret {
@@ -43,18 +46,15 @@ function readRow(): StoredConnection | null {
   }
   if (typeof value.loggingEnabled === "boolean") row.loggingEnabled = value.loggingEnabled;
   if (typeof value.promptCachingEnabled === "boolean") row.promptCachingEnabled = value.promptCachingEnabled;
-  if (Array.isArray(availableModels) && availableModels.every((model) => typeof model === "string")) {
-    row.availableModels = availableModels;
-  }
+  if (isListOfTexts(availableModels)) row.availableModels = availableModels;
   if (row.apiKey && !row.lastValidatedAt) Object.assign(row, readKeyCheck(row));
   return row;
 }
 
-/** Names the stored key with the account it is used for, and shows nothing of it. */
-function digestOf({ apiKey, projectId, organizationId }: StoredConnection): string {
-  return createHash("sha256")
-    .update(JSON.stringify([apiKey?.ciphertext, apiKey?.iv, projectId, organizationId]))
-    .digest("hex");
+/** Names the stored key with the account it is used for. The host draws a new iv each time
+ *  it seals a key, and an iv is no secret. */
+function nameOfKey({ apiKey, projectId, organizationId }: StoredConnection): string {
+  return JSON.stringify([apiKey?.iv, projectId, organizationId]);
 }
 
 // The result of a check made after the key was stored. It has a record of its own: a write
@@ -62,9 +62,9 @@ function digestOf({ apiKey, projectId, organizationId }: StoredConnection): stri
 // with a condition. It counts only for the key it names.
 function readKeyCheck(row: StoredConnection): Pick<StoredConnection, "lastValidatedAt" | "availableModels"> | null {
   const check = getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(CHECK_ID, null);
-  if (!isRecord(check) || check.key !== digestOf(row)) return null;
+  if (!isRecord(check) || check.key !== nameOfKey(row)) return null;
   const { lastValidatedAt, availableModels } = check;
-  return typeof lastValidatedAt === "string" && Array.isArray(availableModels) ? { lastValidatedAt, availableModels } : null;
+  return typeof lastValidatedAt === "string" && isListOfTexts(availableModels) ? { lastValidatedAt, availableModels } : null;
 }
 
 /** The key of the row when it can be read and nobody has checked it, with what the check
@@ -77,7 +77,7 @@ export function readUncheckedOpenAIKey() {
     connection: { apiKey: getOpenAIDeps().decryptSecret(row.apiKey, KEY_AAD), projectId, organizationId },
     recordCheck(availableModels: string[]): void {
       getOpenAIDeps().writeConnectorConfigToDatabase(CHECK_ID, {
-        key: digestOf(row), lastValidatedAt: new Date().toISOString(), availableModels,
+        key: nameOfKey(row), lastValidatedAt: new Date().toISOString(), availableModels,
       });
     },
   };
