@@ -25,7 +25,14 @@ export function sealOpenAIKey(apiKey: string): SealedSecret {
 
 // Keep the sealed key and unset preferences intact across unrelated writes.
 function readRow(): StoredConnection | null {
-  const value = getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(ROW_ID, null);
+  return rowOf(readRecord());
+}
+
+function readRecord(): unknown {
+  return getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(ROW_ID, null);
+}
+
+function rowOf(value: unknown): StoredConnection | null {
   if (!isRecord(value)) return null;
 
   const row: StoredConnection = {};
@@ -45,13 +52,6 @@ function readRow(): StoredConnection | null {
     row.availableModels = availableModels;
   }
   return row;
-}
-
-/** Whether a key is stored, also one that cannot be read. It asks the row itself, because
- *  readRow leaves out a record that is not complete. */
-export function hasStoredOpenAIKey(): boolean {
-  const row = getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(ROW_ID, null);
-  return isRecord(row) && row.apiKey !== undefined && row.apiKey !== null && row.apiKey !== "";
 }
 
 function settingsOf(row: StoredConnection): Omit<OpenAIConnection, "apiKey"> {
@@ -103,20 +103,57 @@ export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   deps.writeConnectorConfigToDatabase(ROW_ID, row);
 }
 
-/** Store a key that nobody has checked. The row no longer counts as checked, and
- *  the list of models goes, because it is the one of the former key. */
-export function storeUncheckedOpenAIKey(input: {
-  sealedApiKey: SealedSecret;
-  projectId?: string;
-  organizationId?: string;
-}): void {
-  const row = readRow() ?? {};
-  row.apiKey = requireSealedKey(input.sealedApiKey);
-  if (input.projectId) row.projectId = input.projectId;
-  if (input.organizationId) row.organizationId = input.organizationId;
-  delete row.lastValidatedAt;
-  row.availableModels = [];
-  getOpenAIDeps().writeConnectorConfigToDatabase(ROW_ID, row);
+type EnvironmentKey = { apiKey: string; projectId?: string; organizationId?: string; replace?: boolean };
+
+/**
+ * What a key of the environment means for the row as it is now, from one reading of it. The key
+ * goes in when the row has none, or with `replace`. A key of the row stays otherwise, also one
+ * that cannot be read; `connection` is then there only when nobody has checked it. `write`
+ * stores the key with the models that OpenAI listed for `connection`, or as unchecked without
+ * them. It writes the row that was read, so the key and its models always belong together.
+ */
+export function planEnvironmentKey(input: EnvironmentKey) {
+  const record = readRecord();
+  const row = rowOf(record) ?? {};
+  // From the record itself, because rowOf leaves out a key record that is not complete.
+  const stored = isRecord(record) && record.apiKey !== undefined && record.apiKey !== null && record.apiKey !== "";
+  const outcome = !stored ? "stored" as const : input.replace ? "replaced" as const : "kept" as const;
+
+  let apiKey: string;
+  if (outcome === "kept") {
+    if (!row.apiKey || row.lastValidatedAt) return { outcome };
+    try {
+      apiKey = getOpenAIDeps().decryptSecret(row.apiKey, KEY_AAD);
+    } catch {
+      return { outcome };
+    }
+  } else {
+    apiKey = input.apiKey.trim();
+    if (!apiKey) throw new Error("The environment supplies no OpenAI key.");
+    if (input.projectId) row.projectId = input.projectId;
+    if (input.organizationId) row.organizationId = input.organizationId;
+  }
+
+  return {
+    outcome,
+    connection: { apiKey, projectId: row.projectId, organizationId: row.organizationId },
+    write(availableModels?: string[]): void {
+      if (outcome === "kept") {
+        if (!availableModels) return;
+      } else {
+        try {
+          row.apiKey = sealOpenAIKey(apiKey);
+        } catch {
+          // Our own words only: another text can quote the key.
+          throw new Error("The OpenAI key of the environment could not be stored.");
+        }
+      }
+      if (availableModels) row.lastValidatedAt = new Date().toISOString();
+      else delete row.lastValidatedAt;
+      row.availableModels = availableModels ?? [];
+      getOpenAIDeps().writeConnectorConfigToDatabase(ROW_ID, row);
+    },
+  };
 }
 
 export function clearOpenAIConnection(): void {
