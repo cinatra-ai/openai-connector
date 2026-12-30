@@ -304,15 +304,21 @@ describe("a key from the environment (cinatra#5114)", () => {
 
   it("is checked by the next boot when the first one could not reach OpenAI, and then no more", async () => {
     const host = activate();
-    const boot = () => host.surface.storeEnvironmentKey({ apiKey: "env-key" });
-    expect(await boot()).toBe("stored");
+    const boot = (name: string) =>
+      host.surface.storeEnvironmentKey({ apiKey: `${name}-key`, projectId: `${name}-p`, organizationId: `${name}-o` });
+    expect(await boot("first")).toBe("stored");
     expect(await isReady(host)).toBe(false);
     models = lists("model-a");
-    expect(await boot()).toBe("kept");
+    // The environment holds another key by now. The stored one stays, so it is the one to ask for.
+    expect(await boot("next")).toBe("kept");
+    const asked = { to: "models", key: "Bearer first-key", project: "first-p", organization: "first-o" };
+    expect(sent).toEqual([asked, asked]);
     expect(await isReady(host)).toBe(true);
-    expect(readOpenAIConnection()).toMatchObject({ apiKey: "env-key", availableModels: ["model-a"] });
-    expect(await boot()).toBe("kept");
-    expect(checksOf()).toHaveLength(2);
+    expect(readOpenAIConnection()).toMatchObject({
+      apiKey: "first-key", projectId: "first-p", organizationId: "first-o", availableModels: ["model-a"],
+    });
+    expect(await boot("next")).toBe("kept");
+    expect(sent).toHaveLength(2);
   });
 
   /** Lets `change` happen in another process while OpenAI is asked, and then OpenAI answer. */
@@ -415,8 +421,12 @@ describe("a key from the environment (cinatra#5114)", () => {
     expect(await host.surface.storeEnvironmentKey({ apiKey: "env-key" })).toBe("stored");
     expect(await isReady(host)).toBe(true);
     expect(await callOf(host)).toMatchObject({ key: "Bearer env-key" });
+    const readBefore = host.read.mock.calls.length;
     await host.surface.actions.clearConnection().catch(() => {});
     expect([...host.rows]).toEqual([["openai", { availableModels: [] }]]);
+    // The disconnect ends with an error in any case, so what it read is looked at here.
+    expect(host.read.mock.calls.length).toBeGreaterThan(readBefore);
+    expect([...new Set(host.read.mock.calls.map(([id]) => id))]).toEqual(["openai"]);
   });
 
   it("says stored when the host asks to replace and no key is there", async () => {
