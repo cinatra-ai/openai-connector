@@ -25,7 +25,14 @@ export function sealOpenAIKey(apiKey: string): SealedSecret {
 
 // Keep the sealed key and unset preferences intact across unrelated writes.
 function readRow(): StoredConnection | null {
-  const value = getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(ROW_ID, null);
+  return rowOf(readRecord());
+}
+
+function readRecord(): unknown {
+  return getOpenAIDeps().readConnectorConfigFromDatabase<unknown>(ROW_ID, null);
+}
+
+function rowOf(value: unknown): StoredConnection | null {
   if (!isRecord(value)) return null;
 
   const row: StoredConnection = {};
@@ -47,27 +54,38 @@ function readRow(): StoredConnection | null {
   return row;
 }
 
-export function readOpenAIConnection(): OpenAIConnection | null {
-  const row = readRow();
-  if (!row) return null;
-  const { apiKey, ...settings } = row;
-  const deps = getOpenAIDeps();
-  const development = deps.isAppDevelopmentMode();
-  const connection: OpenAIConnection = {
+function settingsOf(row: StoredConnection): Omit<OpenAIConnection, "apiKey"> {
+  const { apiKey: _apiKey, ...settings } = row;
+  const development = getOpenAIDeps().isAppDevelopmentMode();
+  return {
     ...settings,
     serviceTier: settings.serviceTier ?? (development ? "flex" : "default"),
     loggingEnabled: settings.loggingEnabled ?? false,
     promptCachingEnabled: settings.promptCachingEnabled ?? development,
     availableModels: settings.availableModels ?? [],
   };
-  if (apiKey) {
+}
+
+export function readOpenAIConnection(): OpenAIConnection | null {
+  const row = readRow();
+  if (!row) return null;
+  const connection: OpenAIConnection = settingsOf(row);
+  if (row.apiKey) {
     try {
-      connection.apiKey = deps.decryptSecret(apiKey, KEY_AAD);
+      connection.apiKey = getOpenAIDeps().decryptSecret(row.apiKey, KEY_AAD);
     } catch {
       // The instance key may be unavailable. Settings are still usable.
     }
   }
   return connection;
+}
+
+/** The stored settings that are no secret, for a page that shows them. They are there also when
+ *  no key is stored or the stored one cannot be read; whether a key is stored is not stated.
+ *  The key is not decrypted. */
+export function readStoredOpenAISettings(): Omit<OpenAIConnection, "apiKey"> | null {
+  const row = readRow();
+  return row && settingsOf(row);
 }
 
 export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
@@ -83,6 +101,77 @@ export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   if (input.availableModels !== undefined) row.availableModels = input.availableModels;
   row.lastValidatedAt = new Date().toISOString();
   deps.writeConnectorConfigToDatabase(ROW_ID, row);
+}
+
+// From the record itself, because rowOf leaves out a key record that is not complete.
+function recordHoldsKey(record: unknown): boolean {
+  return isRecord(record) && record.apiKey !== undefined && record.apiKey !== null && record.apiKey !== "";
+}
+
+/** What the provider surface states as stored (cinatra#5114): the settings that are no secret,
+ *  and whether a key is stored, in the row or at the connection service. The key is not decrypted. */
+export function readStoredSettings() {
+  const record = readRecord();
+  const row = rowOf(record);
+  const { projectId, organizationId, defaultModel, serviceTier, availableModels, lastValidatedAt } =
+    row ? settingsOf(row) : ({} as Partial<OpenAIConnection>);
+  const settings = { projectId, organizationId, defaultModel, serviceTier, availableModels, lastValidatedAt };
+  return {
+    keyStored: recordHoldsKey(record) || Boolean(getOpenAIDeps().nango.getPrimarySavedConnection("openai")),
+    ...Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined)) as Partial<typeof settings>,
+  };
+}
+
+type EnvironmentKey = { apiKey: string; projectId?: string; organizationId?: string; replace?: boolean };
+
+/**
+ * What a key of the environment means for the row as it is now, from one reading of it. The key
+ * goes in when the row has none, or with `replace`. A key of the row stays otherwise, also one
+ * that cannot be read; `connection` is then there only when nobody has checked it. `write`
+ * stores the key with the models that OpenAI listed for `connection`, or as unchecked without
+ * them. It writes the row that was read, so the key and its models always belong together.
+ */
+export function planEnvironmentKey(input: EnvironmentKey) {
+  const record = readRecord();
+  const row = rowOf(record) ?? {};
+  const stored = recordHoldsKey(record);
+  const outcome = !stored ? "stored" as const : input.replace ? "replaced" as const : "kept" as const;
+
+  let apiKey: string;
+  if (outcome === "kept") {
+    if (!row.apiKey || row.lastValidatedAt) return { outcome };
+    try {
+      apiKey = getOpenAIDeps().decryptSecret(row.apiKey, KEY_AAD);
+    } catch {
+      return { outcome };
+    }
+  } else {
+    apiKey = input.apiKey.trim();
+    if (!apiKey) throw new Error("The environment supplies no OpenAI key.");
+    if (input.projectId) row.projectId = input.projectId;
+    if (input.organizationId) row.organizationId = input.organizationId;
+  }
+
+  return {
+    outcome,
+    connection: { apiKey, projectId: row.projectId, organizationId: row.organizationId },
+    write(availableModels?: string[]): void {
+      if (outcome === "kept") {
+        if (!availableModels) return;
+      } else {
+        try {
+          row.apiKey = sealOpenAIKey(apiKey);
+        } catch {
+          // Our own words only: another text can quote the key.
+          throw new Error("The OpenAI key of the environment could not be stored.");
+        }
+      }
+      if (availableModels) row.lastValidatedAt = new Date().toISOString();
+      else delete row.lastValidatedAt;
+      row.availableModels = availableModels ?? [];
+      getOpenAIDeps().writeConnectorConfigToDatabase(ROW_ID, row);
+    },
+  };
 }
 
 export function clearOpenAIConnection(): void {

@@ -23,6 +23,7 @@ vi.mock("../index", () => ({
 }));
 
 vi.mock("../actions-core", () => ({
+  storeEnvironmentKey: vi.fn(),
   makeOpenAIConnectionActions: vi.fn(() => ({
     saveConnection: vi.fn(),
     clearConnection: vi.fn(),

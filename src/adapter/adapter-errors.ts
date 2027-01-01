@@ -83,3 +83,20 @@ export class BatchFailedError extends Error {
     this.reason = reason;
   }
 }
+
+/**
+ * A call offers the tool `web_fetch` (open a web page at a given address), and it
+ * cannot be sent with this call (cinatra-ai/cinatra#7903). Leaving the tool out
+ * would let the model answer about a page it never opened, so the call is refused
+ * before any request. The host reads the `code` and shows the sentence.
+ */
+export class WebFetchUnavailableError extends Error {
+  readonly code = "web_fetch_unavailable" as const;
+  readonly provider: LlmProvider;
+
+  constructor(provider: LlmProvider, sentence: string) {
+    super(sentence);
+    this.name = "WebFetchUnavailableError";
+    this.provider = provider;
+  }
+}

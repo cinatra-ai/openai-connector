@@ -14,7 +14,13 @@
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getOpenAIDeps, type SealedSecret } from "./deps";
-import { clearOpenAIConnection, readOpenAIConnection, sealOpenAIKey, updateOpenAIConnection } from "./connection-store";
+import {
+  clearOpenAIConnection,
+  planEnvironmentKey,
+  readOpenAIConnection,
+  sealOpenAIKey,
+  updateOpenAIConnection,
+} from "./connection-store";
 import { ModelListError } from "./latest-model";
 import { LATEST_MODEL_OPTION } from "./model-rules";
 import {
@@ -77,6 +83,35 @@ function changeConnection<T>(change: () => Promise<T>, errorRedirectTo?: string)
   // A timed out caller leaves, but the next change still waits for the running one.
   shared[changeChain] = Promise.allSettled([previous, result]).then(() => {});
   return result;
+}
+
+/**
+ * Stores a key that the environment supplies in the row of this connector: when no key
+ * is stored, or with `replace` in place of the one in the row. The host calls it at boot,
+ * when nobody is signed in. OpenAI is asked first, so the key is written once, together with
+ * its models. When OpenAI does not take it or gives no answer, it is stored as unchecked, and
+ * the next call asks again for a key of the row that nobody has checked.
+ */
+export function storeEnvironmentKey(
+  input: Parameters<typeof planEnvironmentKey>[0],
+): Promise<"stored" | "replaced" | "kept"> {
+  return changeConnection(async () => {
+    // The calls use the key of the connection service before the one of the row, so a key
+    // written to the row would not reach them. That key is not for this function to
+    // replace. The saved pointer counts also while the service is off: it works again after.
+    const plan = () =>
+      getOpenAIDeps().nango.getPrimarySavedConnection("openai") ? { outcome: "kept" as const } : planEnvironmentKey(input);
+
+    const { outcome, connection } = plan();
+    if (!connection) return outcome;
+    const models = await listAvailableOpenAIModels(connection).catch(() => undefined);
+
+    // Another process can have changed the connection meanwhile, so the row is read again.
+    // From here on nothing is waited for.
+    const now = plan();
+    now.write?.(JSON.stringify(now.connection) === JSON.stringify(connection) ? models : undefined);
+    return now.outcome;
+  });
 }
 
 const openAIConnectionSchema = z.object({

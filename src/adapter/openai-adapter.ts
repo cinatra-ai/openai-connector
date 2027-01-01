@@ -58,6 +58,7 @@ import {
   effortFor,
   outputLimitFor,
   serviceTierFor,
+  thinks,
 } from "../model-rules";
 // The contractual tool name ("sandbox_execute") — translation + dispatch key.
 import { SANDBOX_EXECUTE_TOOL_NAME } from "./adapter-floor";
@@ -80,7 +81,7 @@ import {
   toNeutralBatchStatus,
   toNeutralOutcome,
 } from "./openai-batch-v2";
-import { BatchFailedError, BatchResultsNotReadyError } from "./adapter-errors";
+import { BatchFailedError, BatchResultsNotReadyError, WebFetchUnavailableError } from "./adapter-errors";
 
 /**
  * Structural mirror of the openai-connector's `OpenAIConnectionConfig`
@@ -164,6 +165,12 @@ function isWebSearchTool(tool: LlmTool): tool is LlmWebSearchTool {
   return "type" in tool && tool.type === "web_search";
 }
 
+/** `web_fetch`: open the page at a given address (cinatra-ai/cinatra#7903). Read by its
+ *  kind, so the connector also compiles against a host whose SDK does not know it yet. */
+function isWebFetchTool(tool: LlmTool): boolean {
+  return "type" in tool && (tool.type as string) === "web_fetch";
+}
+
 function isShellTool(tool: LlmTool): tool is LlmShellTool {
   return "type" in tool && tool.type === "shell";
 }
@@ -245,12 +252,7 @@ function nativeShellSkillListing(
 
 
 function isFunctionTool(tool: LlmTool): tool is LlmFunctionTool {
-  return (
-    !isShellTool(tool) &&
-    !isMcpTool(tool) &&
-    !isContainerSkillsTool(tool) &&
-    !isSandboxExecutionTool(tool)
-  );
+  return !("type" in tool) || tool.type === "function" || tool.type === undefined;
 }
 
 /**
@@ -284,9 +286,21 @@ function translateTools(tools: LlmTool[], resolvedModel: string) {
   const mergeSkillsIntoNativeShell = Boolean(sandboxTool) && shellCapable;
   let emittedNativeShell = false;
   let emittedSkillRead = false;
+  let emittedWebSearch = false;
 
   for (const t of tools) {
-    if (isWebSearchTool(t)) {
+    if (isWebSearchTool(t) || isWebFetchTool(t)) {
+      // OpenAI opens a page with its web search too (the action `open_page`), and only
+      // with a model that thinks, so a call with another model is refused.
+      // https://developers.openai.com/api/docs/guides/tools-web-search, read on 2026-12-27.
+      if (isWebFetchTool(t) && !thinks(resolvedModel)) {
+        throw new WebFetchUnavailableError(
+          "openai",
+          `The model "${resolvedModel}" cannot open a web page. Choose a GPT-5 model or a newer one.`,
+        );
+      }
+      if (emittedWebSearch) continue; // one tool serves both kinds
+      emittedWebSearch = true;
       // OpenAI Responses API built-in tool — no execute handler needed; processed server-side.
       defs.push({ type: "web_search" });
     } else if (isShellTool(t)) {
@@ -356,7 +370,7 @@ function translateTools(tools: LlmTool[], resolvedModel: string) {
       // container_skills. Defensive skip to avoid mis-emitting it as a
       // broken function tool.
       continue;
-    } else {
+    } else if (isFunctionTool(t)) {
       defs.push({
         type: "function",
         name: t.name,
@@ -364,6 +378,10 @@ function translateTools(tools: LlmTool[], resolvedModel: string) {
         parameters: t.parameters,
         strict: false,
       });
+    } else {
+      // A kind this connector does not know is refused before any request: sent as a
+      // function it would have no name, and left out the model would miss it unsaid.
+      throw new Error(`OpenAI cannot use a tool of the kind "${(t as { type: string }).type}".`);
     }
   }
 
@@ -605,6 +623,12 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
     // host needs no rule of its own (cinatra-ai/cinatra#5113). Plain data; a host
     // below SDK ABI 2.11.0 does not read it and applies its own, equal rules.
     attachmentInput: OPENAI_ATTACHMENT_INPUT,
+
+    // This adapter hands the tool `web_fetch` (open a page at a given address) to
+    // its provider (cinatra-ai/cinatra#7903). The host refuses a call that offers
+    // the tool to an adapter without this. Spread, so the connector also compiles
+    // against a host whose SDK does not know the member yet.
+    ...({ webFetch: true } as const),
 
     // -----------------------------------------------------------------------
     // generate — non-streaming, with optional multi-step tool loop

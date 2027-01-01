@@ -45,7 +45,8 @@ import {
   type OpenAIConnectionConfig,
 } from "./index";
 import { OPENAI_LOG_CAPTURE_CHANNEL } from "./log-capture-channel";
-import { makeOpenAIConnectionActions } from "./actions-core";
+import { makeOpenAIConnectionActions, storeEnvironmentKey } from "./actions-core";
+import { readStoredSettings } from "./connection-store";
 import { registerOpenAIUiActions } from "./register-ui-actions";
 import { readOpenAIModelPrices } from "./model-prices";
 import { registerOpenAIConnector, type OpenAIConnectorDeps } from "./deps";
@@ -210,6 +211,10 @@ export function register(ctx: ExtensionHostContext): void {
       // non-empty key exists, so this maps cleanly onto the host's
       // readable/absent split (mirrors the anthropic connector's reader).
       getConfiguredAPIKey: async () => (await getConfiguredOpenAIConnection())?.apiKey ?? null,
+      // A key that the environment supplies at boot (cinatra#5114).
+      storeEnvironmentKey,
+      // What is stored, for a page that shows it; never the key (cinatra#5114).
+      readStoredSettings: async () => readStoredSettings(),
       listAvailableModels: (input: { projectId?: string; organizationId?: string }) =>
         listAvailableOpenAIModels(input),
       filterVisibleModels: (models: string[]) => filterVisibleOpenAIModels(models),
