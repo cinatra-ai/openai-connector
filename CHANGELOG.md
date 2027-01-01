@@ -6,7 +6,7 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
-- Fixed: a stop ends the answer while it streams. A tool that OpenAI runs through MCP is finished and reported first.
+- Fixed: a stop ends the answer while it streams. A tool that OpenAI runs through MCP, and whose arguments were complete before the stop, is finished and reported first. Nothing else of the answer follows.
 - Added: the host can read what is stored through `readStoredSettings`: the settings that are no secret and whether a key is stored, in the connector's own row or at the connection service. The key is never part of the answer and is not decrypted for it.
 - Added: `readStoredOpenAISettings` gives the host the stored settings that are no secret, such as the service tier, the default model, the project, the organization and the time of the last check. They are there also when no key is stored or the stored one cannot be read. The key is never part of them.
 - Added: the host can hand over a key that the environment supplies, through `storeEnvironmentKey`. The connector stores it if none is stored yet. A stored key stays, also one that cannot be read, unless the host asks to replace it. A key that the connection service holds always stays. A stored key that is not checked yet gets the check of a save.
