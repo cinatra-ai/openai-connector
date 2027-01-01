@@ -103,6 +103,25 @@ export function updateOpenAIConnection(input: OpenAIConnectionUpdate): void {
   deps.writeConnectorConfigToDatabase(ROW_ID, row);
 }
 
+// From the record itself, because rowOf leaves out a key record that is not complete.
+function recordHoldsKey(record: unknown): boolean {
+  return isRecord(record) && record.apiKey !== undefined && record.apiKey !== null && record.apiKey !== "";
+}
+
+/** What the provider surface states as stored (cinatra#5114): the settings that are no secret,
+ *  and whether a key is stored, in the row or at the connection service. The key is not decrypted. */
+export function readStoredSettings() {
+  const record = readRecord();
+  const row = rowOf(record);
+  const { projectId, organizationId, defaultModel, serviceTier, availableModels, lastValidatedAt } =
+    row ? settingsOf(row) : ({} as Partial<OpenAIConnection>);
+  const settings = { projectId, organizationId, defaultModel, serviceTier, availableModels, lastValidatedAt };
+  return {
+    keyStored: recordHoldsKey(record) || Boolean(getOpenAIDeps().nango.getPrimarySavedConnection("openai")),
+    ...Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined)) as Partial<typeof settings>,
+  };
+}
+
 type EnvironmentKey = { apiKey: string; projectId?: string; organizationId?: string; replace?: boolean };
 
 /**
@@ -115,8 +134,7 @@ type EnvironmentKey = { apiKey: string; projectId?: string; organizationId?: str
 export function planEnvironmentKey(input: EnvironmentKey) {
   const record = readRecord();
   const row = rowOf(record) ?? {};
-  // From the record itself, because rowOf leaves out a key record that is not complete.
-  const stored = isRecord(record) && record.apiKey !== undefined && record.apiKey !== null && record.apiKey !== "";
+  const stored = recordHoldsKey(record);
   const outcome = !stored ? "stored" as const : input.replace ? "replaced" as const : "kept" as const;
 
   let apiKey: string;
