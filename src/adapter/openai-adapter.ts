@@ -8,6 +8,7 @@ import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 // check + redaction still apply unchanged.
 import { listAvailableOpenAIModels, writeOpenAILogFile } from "../index";
 import { guardExits, withoutKey } from "../without-key";
+import { answerUntilStop, stoppedError, streamStop } from "./stream-stop";
 import { getOpenAIDeps } from "../deps";
 import type {
   LlmProviderAdapter,
@@ -565,6 +566,16 @@ function ending(response: unknown): { status: string; incompleteReason: string |
   };
 }
 
+type McpCallItem = { type?: string; id?: string; status?: string; output?: string | null; error?: unknown };
+
+/** An MCP call that OpenAI ran to its end, with a result or an error. */
+function isFinishedMcpCall(item: McpCallItem): boolean {
+  return (
+    item.type === "mcp_call" &&
+    (item.status === "completed" || item.status === "failed" || item.output != null || item.error != null)
+  );
+}
+
 async function executeFunctionTool(tool: LlmFunctionTool, args: Record<string, unknown>): Promise<string> {
   try {
     const result = await tool.execute(args);
@@ -863,8 +874,33 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
       const toolDefs = input.tools ? translateTools(input.tools, resolvedModel) : undefined;
       const mcpServerLabels = (input.tools ?? []).filter(isMcpTool).map((tool) => tool.serverLabel);
 
+      const reportMcpCall = (item: unknown) => {
+        const mc = item as { type?: string; id?: string; name?: string; server_label?: string; arguments?: string; output?: string };
+        if (mc.type !== "mcp_call" || !mc.id || !mc.name) return;
+        let args: Record<string, unknown> = {};
+        try { args = mc.arguments ? JSON.parse(mc.arguments) : {}; } catch { /* keep empty */ }
+        input.onToolCall({ id: mc.id, name: mc.name, arguments: args, serverLabel: mc.server_label });
+        input.onToolResult({ id: mc.id, name: mc.name, result: mc.output ?? "", serverLabel: mc.server_label });
+      };
+
+      const answer = answerUntilStop(input);
+      if (answer.stopped()) return input.onError(stoppedError());
+      // After a stop a response can end without its last event, and then lacks the results
+      // that came. So each finished call is reported from its own event, or else from the output.
+      const reportMcpCallsAfterStop = (finished: McpCallItem[], output: unknown[]) => {
+        const rest = (output as McpCallItem[]).filter(
+          (item) => isFinishedMcpCall(item) && !finished.some((call) => call.id === item.id),
+        );
+        [...finished, ...rest].forEach(reportMcpCall);
+      };
+      const endStopped = (response: unknown) => {
+        const usage = extractOpenAIUsage(response);
+        if (usage) input.onUsageData?.(usage);
+        input.onError(stoppedError());
+      };
+
       for (let step = 0; step < maxSteps; step++) {
-        input.onStepStart(step + 1);
+        answer.onStepStart(step + 1);
 
         const requestBody: Record<string, unknown> = {
           model: resolvedModel,
@@ -893,6 +929,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
         }> = [];
         let stepTextEmitted = false;
         let finalResponse: unknown;
+        const finishedMcpCalls: McpCallItem[] = [];
 
         // Mirror the non-streaming 424 handling (#530 CodeRabbit follow-up):
         // `stream()` sends the SAME MCP-injected `tools` payload through
@@ -911,6 +948,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           pendingFunctionCalls.length = 0;
           pendingShellCalls.length = 0;
           stepTextEmitted = false;
+          finishedMcpCalls.length = 0;
 
           const attemptBody: Record<string, unknown> = attemptTools
             ? { ...requestBody, tools: attemptTools }
@@ -919,6 +957,9 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             ...attemptBody,
             model: resolvedModel,
           } as Parameters<typeof client.responses.stream>[0]);
+          // OpenAI runs an MCP call within one response, so each response has its own.
+          const stop = streamStop(input.signal);
+          const release = stop.follow(stream);
 
           let currentFunctionCallIndex = -1;
           // Track the parent output_item type so `response.output_text.delta`
@@ -955,7 +996,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   // is not "final_answer" — dropping both here is the leak fix.
                   if (currentOutputItemType === "message" && isUserVisibleMessagePhase(currentOutputItemPhase)) {
                     stepTextEmitted = true;
-                    input.onTextDelta((event as { delta?: string }).delta ?? "");
+                    answer.onTextDelta((event as { delta?: string }).delta ?? "");
                   }
                   break;
                 }
@@ -990,6 +1031,16 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                   // message items) is still treated as visible message text.
                   currentOutputItemType = "message";
                   currentOutputItemPhase = null;
+                  const doneItem = (event as { item?: McpCallItem }).item;
+                  if (doneItem?.type === "mcp_call" && doneItem.id) {
+                    if (isFinishedMcpCall(doneItem)) finishedMcpCalls.push(doneItem);
+                    stop.callEnded(doneItem.id);
+                  }
+                  break;
+                }
+
+                case "response.mcp_call_arguments.done": {
+                  stop.callBegan(event.item_id);
                   break;
                 }
 
@@ -1013,6 +1064,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
                 }
 
                 case "error": {
+                  if (answer.stopped()) break; // the end of the stream reports it
                   const errorMsg = (event as { message?: string }).message ?? "OpenAI stream error";
                   input.onError(new Error(errorMsg));
                   break;
@@ -1023,7 +1075,9 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             // The server's log is an exit of its own.
             streamIterationError =
               error instanceof Error ? withoutKey(error, apiKey) : new Error("OpenAI stream failed");
-            console.error(`[openai.ts] Stream iteration error at step ${step + 1}:`, streamIterationError.message, streamIterationError);
+            if (!answer.stopped()) console.error(`[openai.ts] Stream iteration error at step ${step + 1}:`, streamIterationError.message, streamIterationError);
+          } finally {
+            release();
           }
 
           // Always attempt finalResponse() — even after a stream iteration error.
@@ -1045,13 +1099,21 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
           } catch (finalErr) {
             withoutKey(finalErr, apiKey);
             const msg = finalErr instanceof Error ? finalErr.message : "finalResponse() failed";
-            console.error(`[openai.ts] finalResponse() failed at step ${step + 1}:`, msg);
+            if (!answer.stopped()) console.error(`[openai.ts] finalResponse() failed at step ${step + 1}:`, msg);
             const status = (finalErr as { status?: unknown } | null)?.status;
             stepError = streamIterationError ?? Object.assign(new Error(msg), status === undefined ? {} : { status });
             classifyError = streamIterationError ?? finalErr;
           }
 
           if (!stepError) break attempt; // success — fall through to output handling
+
+          if (answer.stopped()) {
+            // The stop ended the stream, or the connection broke while a call was still open.
+            reportMcpCallsAfterStop(finishedMcpCalls, []);
+            input.onError(stepError);
+            recovered = true;
+            break attempt;
+          }
 
           // The attempt failed. Classify it as a hosted-MCP 424 against the
           // tools we actually sent. `none` (any non-424, or already retried) →
@@ -1115,7 +1177,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             if (typedItem.type === "message" && isUserVisibleMessagePhase(typedItem.phase) && Array.isArray(typedItem.content)) {
               for (const part of typedItem.content) {
                 if (part.type === "output_text" && typeof part.text === "string" && part.text) {
-                  input.onTextDelta(part.text);
+                  answer.onTextDelta(part.text);
                   stepTextEmitted = true;
                 }
               }
@@ -1124,19 +1186,11 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
         }
 
         // Emit tool call/result events for native MCP calls handled server-side by OpenAI.
-        // These never fire response.output_item.added events during streaming, so we
-        // extract them from finalResponse().output after each step.
+        // Each of them is complete in the final response, so they are reported from it once.
         {
           const outputItems = (finalResponse as { output?: unknown[] }).output ?? [];
-          for (const item of outputItems) {
-            const mc = item as { type?: string; id?: string; name?: string; server_label?: string; arguments?: string; output?: string; status?: string };
-            if (mc.type === "mcp_call" && mc.id && mc.name) {
-              let args: Record<string, unknown> = {};
-              try { args = mc.arguments ? JSON.parse(mc.arguments) : {}; } catch { /* keep empty */ }
-              input.onToolCall({ id: mc.id, name: mc.name, arguments: args, serverLabel: mc.server_label });
-              input.onToolResult({ id: mc.id, name: mc.name, result: mc.output ?? "", serverLabel: mc.server_label });
-            }
-          }
+          if (answer.stopped()) reportMcpCallsAfterStop(finishedMcpCalls, outputItems);
+          else outputItems.forEach(reportMcpCall);
         }
 
         // Extract URL citations from text content annotations (web_search results)
@@ -1161,11 +1215,17 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
             }
           }
           if (citations.length > 0) {
-            input.onCitations(citations);
+            answer.onCitations(citations);
           }
         }
 
-        input.onStepEnd(step + 1);
+        answer.onStepEnd(step + 1);
+
+        // The response was complete before the stop could end it.
+        if (answer.stopped()) {
+          endStopped(finalResponse);
+          break;
+        }
 
         // The answer was cut off or failed: the caller hears it as an error, because a stream
         // has no other way to say so. A tool call in it may be incomplete and does
@@ -1195,6 +1255,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
 
         // Execute function tool calls
         for (const tc of pendingFunctionCalls) {
+          if (answer.stopped()) break;
           const originalName = tc.name;
           const toolCallEvent: LlmToolCall = {
             id: tc.callId,
@@ -1250,6 +1311,7 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
         // generate loop's singular-native-shell note); legacy skill-shell
         // fallback only when no sandbox tool exists.
         for (const sc of pendingShellCalls) {
+          if (answer.stopped()) break;
           const shellExecutor =
             findSandboxTool(input.tools ?? []) ?? findShellTool(input.tools ?? []);
 
@@ -1288,6 +1350,12 @@ export function createOpenAIProviderAdapter(connection: OpenAIConnectionConfig):
               })),
             });
           }
+        }
+
+        // A stop while a tool of the caller ran: the tool is finished, and nothing follows.
+        if (answer.stopped()) {
+          endStopped(finalResponse);
+          break;
         }
       }
     },
